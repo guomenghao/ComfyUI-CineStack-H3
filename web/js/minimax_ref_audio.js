@@ -1,6 +1,6 @@
 // Modified for CineStack on 2026-10-13; see CHANGELOG.md and NOTICE.
 import { api } from "../../scripts/api.js";
-import { fileForComfyUpload } from "./minimax_gen_timeline.js";
+import { createUploadId, fileForComfyUpload } from "./minimax_gen_timeline.js";
 
 const CHUNK_SIZE = 8 * 1024 * 1024;
 const COMFY_UPLOAD_SOFT_LIMIT = 95 * 1024 * 1024;
@@ -59,7 +59,7 @@ export async function prepareLocalReferenceAudio(file, onProgress) {
         return prepared;
     }
 
-    const uploadId = crypto.randomUUID();
+    const uploadId = createUploadId();
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
     for (let index = 0; index < totalChunks; index++) {
         const start = index * CHUNK_SIZE;

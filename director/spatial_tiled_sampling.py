@@ -267,8 +267,10 @@ def _rebuild_layout(payload: dict, latent_t: int, tile_h: int, tile_w: int, audi
         return PackedLayout(*args, **kwargs)
 
 
-def _install_tile_payloads(cfg_guider, *, axis: str, start: int, end: int, tile_shapes, full_h: int, full_w: int):
-    restorations: list[tuple[Any, str, Any]] = []
+def _install_tile_payloads(
+    cfg_guider, *, axis: str, start: int, end: int, tile_shapes, full_h: int, full_w: int,
+    restorations: list[tuple[Any, str, Any]],
+) -> None:
     vs = tile_shapes[0]
     tile_h = (int(vs[3]) + 1) // 2 * 2
     tile_w = (int(vs[4]) + 1) // 2 * 2
@@ -280,6 +282,16 @@ def _install_tile_payloads(cfg_guider, *, axis: str, start: int, end: int, tile_
         if shape_cond is not None and hasattr(shape_cond, "cond"):
             restorations.append((shape_cond, "cond", shape_cond.cond))
             shape_cond.cond = tile_shapes
+
+        # The model gets this unpacked video mask from conditioning, separately
+        # from the packed sampler mask. Leave the audio condition whole.
+        mask_cond = model_conds.get("denoise_mask")
+        mask = getattr(mask_cond, "cond", None)
+        if isinstance(mask, torch.Tensor) and mask.ndim == 5:
+            tile_mask, cropped = _crop_generate_video(mask, full_h, full_w, axis, start, end)
+            if cropped:
+                restorations.append((mask_cond, "cond", mask))
+                mask_cond.cond = tile_mask
 
         payload_cond = model_conds.get("minimax_payload")
         payload = getattr(payload_cond, "cond", None) if payload_cond is not None else None
@@ -308,11 +320,11 @@ def _install_tile_payloads(cfg_guider, *, axis: str, start: int, end: int, tile_
             )
         new_payload["layout"] = layout
         payload_cond.cond = new_payload
-    return restorations
 
 
 def _restore_payloads(restorations: list[tuple[Any, str, Any]]) -> None:
-    for obj, attr, value in restorations:
+    # Multiple groups may share the same condition object.
+    for obj, attr, value in reversed(restorations):
         setattr(obj, attr, value)
 
 
@@ -453,7 +465,7 @@ def _tiled_model_call(
                 model_k.noise, _, _ = _crop_packed(saved_noise, full_shapes, axis, ax_start, ax_end)
             restorations = []
             try:
-                restorations = _install_tile_payloads(
+                _install_tile_payloads(
                     cfg,
                     axis=axis,
                     start=ax_start,
@@ -461,6 +473,7 @@ def _tiled_model_call(
                     tile_shapes=tile_shapes,
                     full_h=full_h,
                     full_w=full_w,
+                    restorations=restorations,
                 )
             except Exception as exc:
                 _restore_payloads(restorations)

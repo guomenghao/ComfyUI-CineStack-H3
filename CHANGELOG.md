@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Crop and restore the model-side H3 video denoise mask with each spatial tile. This addresses SelfLift failures when a segment uses the previous segment as a guide. Based on [upstream #284](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/pull/284).
+- Support Director pack import and video, image-batch and reference-audio uploads when ComfyUI is opened over plain HTTP on a LAN. Based on [upstream #295](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/pull/295).
+- Keep the existing workflow and cache formats, per-segment seed, strict refine-only behavior, connected boundaries and rolling export.
+
 ## 0.6.11 — 2026-10-17
 
 - Recover the Director DOM panel when Nodes 2.0 / legacy hosts reattach it; restore detached editor roots without recreating settings, ignore late mounts after node removal, and show a retry action on initialization errors.

@@ -35,6 +35,7 @@ import {
     MIXED_SEGMENT_TASKS,
     roundDurationSec,
     sumFrameCounts,
+    createUploadId,
     fileForComfyUpload,
     safeUploadFilename,
 } from "./minimax_gen_timeline.js";
@@ -660,7 +661,7 @@ async function uploadImage(file) {
 
 async function uploadChunked(file) {
     const filename = safeUploadFilename(file?.name, file?.type);
-    const uploadId = crypto.randomUUID();
+    const uploadId = createUploadId();
     const totalChunks = Math.ceil(file.size / BATCH_CHUNK_SIZE);
     for (let i = 0; i < totalChunks; i++) {
         const start = i * BATCH_CHUNK_SIZE;

@@ -47,3 +47,4 @@ jobs:
       - run: node tests/test_segment_seed_frontend.mjs
       - run: node tests/test_director_overview_frontend.mjs
       - run: node tests/test_frontend_asset_cache.mjs
+      - run: node tests/test_lan_uploads_frontend.mjs
