@@ -8,9 +8,9 @@
 
 [English](README_EN.md) · [制作案例](docs/production-cases.md) · [示例工作流](example_workflows/README.md) · [安装](#安装与更新) · [变更日志](CHANGELOG.md)
 
-当前 H3 版本 **0.6.11**，通过 Git 安装；尚未发布到 Comfy Registry。影栈当前提供 H3 生成模块，完整本地影视平台是后续方向。
+当前 H3 版本 **0.7.0**。可通过 Git 安装，ComfyUI Manager 的可安装状态见 [Comfy Registry](https://registry.comfy.org/publishers/cinestack/nodes/cinestack-h3)。影栈当前提供 H3 生成模块，完整本地影视平台是后续方向。
 
-新手入口：[五段独立 seed → 仅二采 → 滚动导出的可导入模板](docs/five-shot-workflow.md)。0.6.11 补上 Nodes 2.0 面板挂载恢复与加载失败重试；[安装与发布准备](docs/publishing.md)列明已验证范围和待完成的 GPU 验收。
+新手入口：[五段独立 seed → 仅二采 → 滚动导出的可导入模板](docs/five-shot-workflow.md)。0.7.0 支持[整片一采候选与仅二采](docs/first-pass-drafts.md)，并在提交前显示实际运行对象与已知缓存问题。[安装与发布说明](docs/publishing.md)列明验证范围。
 
 ## 看真实界面，再看操作步骤
 
@@ -120,6 +120,7 @@ python -m pip install -r requirements.txt
 | 使用人物或素材参考 | [参考生成示例](example_workflows/minimax_h3_director_r2v.json) |
 | 学习一采与二采接线 | [二采示例](example_workflows/minimax_h3_director_二采_加速.json) |
 | 局部返工并导出整片 | [制作案例与滚动接线说明](docs/production-cases.md) |
+| 多份一采审片后只精修选中稿 | [一采候选操作与技术方案](docs/first-pass-drafts.md) |
 | 使用已有二采原片做后处理 | [文件视频后处理说明](docs/dlss-timing-0.2.1.txt) |
 
 仓库 JSON 示例是基础接线模板，不代表已预设滚动生成或严格仅二采；导入后配置自己的模型、素材、执行方式与输出。不要在未核对设置时直接运行陌生工作流。

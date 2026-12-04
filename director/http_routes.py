@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 
 import folder_paths
@@ -17,6 +18,7 @@ from aiohttp import web
 from server import PromptServer
 from ..package_version import PLUGIN_VERSION
 from ..frontend_assets import get_frontend_assets
+from ..lib.managed_paths import resolve_under_root
 
 log = logging.getLogger("ComfyUI-CineStack-H3.director")
 
@@ -87,8 +89,11 @@ def _list_input_media(kind: str) -> list[dict]:
             if ext not in exts:
                 continue
             abs_path = os.path.join(root, name)
+            media_path = resolve_under_root(abs_path, input_dir)
+            if media_path is None:
+                continue
             try:
-                stat = os.stat(abs_path)
+                stat = media_path.stat()
             except OSError:
                 continue
             try:
@@ -102,10 +107,10 @@ def _list_input_media(kind: str) -> list[dict]:
                 subfolder = ""
             width, height = (0, 0)
             if ext in IMAGE_EXTS:
-                width, height = _peek_image_size(abs_path)
+                width, height = _peek_image_size(media_path)
             elif peek_video is not None and ext in VIDEO_EXTS:
                 try:
-                    width, height = peek_video(abs_path)
+                    width, height = peek_video(str(media_path))
                 except Exception:
                     width, height = 0, 0
             items.append(
@@ -127,6 +132,37 @@ def _list_input_media(kind: str) -> list[dict]:
     return items
 
 
+def _chunk_indices(post):
+    try:
+        chunk_index = int(post.get("chunk_index", 0))
+        total_chunks = int(post.get("total_chunks", 1))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid chunk index.") from exc
+    if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
+        raise ValueError("Chunk index out of range.")
+    return chunk_index, total_chunks
+
+
+def _upload_part_path(session_dir, index):
+    return os.path.join(session_dir, f"{index:06d}.part")
+
+
+def _write_upload_part(session_dir, index, source):
+    os.makedirs(session_dir, exist_ok=True)
+    with open(_upload_part_path(session_dir, index), "wb") as out:
+        shutil.copyfileobj(source, out, length=1024 * 1024)
+
+
+def _assemble_upload_parts(session_dir, total_chunks, destination):
+    with open(destination, "wb") as out:
+        for index in range(total_chunks):
+            part = _upload_part_path(session_dir, index)
+            if not os.path.isfile(part):
+                raise ValueError(f"Missing chunk {index}.")
+            with open(part, "rb") as src:
+                shutil.copyfileobj(src, out)
+
+
 async def minimax_upload_video_chunk(request):
     try:
         post = await request.post()
@@ -139,54 +175,37 @@ async def minimax_upload_video_chunk(request):
     if not upload_id or chunk_field is None:
         return web.Response(status=400, text="Missing upload_id or chunk.")
 
-    if ".." in upload_id or "/" in upload_id or "\\" in upload_id:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", upload_id):
         return web.Response(status=400, text="Invalid upload_id.")
 
     try:
-        chunk_index = int(post.get("chunk_index", 0))
-        total_chunks = int(post.get("total_chunks", 1))
-    except (TypeError, ValueError):
-        return web.Response(status=400, text="Invalid chunk index.")
-
-    if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
-        return web.Response(status=400, text="Chunk index out of range.")
+        chunk_index, total_chunks = _chunk_indices(post)
+    except ValueError as exc:
+        return web.Response(status=400, text=str(exc))
 
     session_dir = os.path.join(CHUNK_ROOT, upload_id)
-    os.makedirs(session_dir, exist_ok=True)
-    part_path = os.path.join(session_dir, f"{chunk_index:06d}.part")
-
-    with open(part_path, "wb") as out:
-        while True:
-            block = chunk_field.file.read(1024 * 1024)
-            if not block:
-                break
-            out.write(block)
-
+    _write_upload_part(session_dir, chunk_index, chunk_field.file)
     if chunk_index + 1 < total_chunks:
         return web.json_response({"status": "ok", "chunk_index": chunk_index})
 
     input_dir = folder_paths.get_input_directory()
-    out_path = os.path.join(input_dir, filename)
-    if os.path.exists(out_path):
-        stem, ext = os.path.splitext(filename)
-        for n in range(1, 1000):
-            candidate = f"{stem}_{n}{ext}"
-            candidate_path = os.path.join(input_dir, candidate)
-            if not os.path.exists(candidate_path):
-                out_path = candidate_path
-                filename = candidate
-                break
-
-    with open(out_path, "wb") as out:
-        for i in range(total_chunks):
-            part = os.path.join(session_dir, f"{i:06d}.part")
-            if not os.path.isfile(part):
-                shutil.rmtree(session_dir, ignore_errors=True)
-                return web.Response(status=400, text=f"Missing chunk {i}.")
-            with open(part, "rb") as src:
-                shutil.copyfileobj(src, out)
-
-    shutil.rmtree(session_dir, ignore_errors=True)
+    try:
+        # Stage on the input filesystem so only a complete file is published.
+        with tempfile.TemporaryDirectory(prefix=".minimax_upload_", dir=input_dir) as staging:
+            destination = os.path.join(staging, filename)
+            _assemble_upload_parts(session_dir, total_chunks, destination)
+            stem, ext = os.path.splitext(filename)
+            suffix = 1
+            out_path = os.path.join(input_dir, filename)
+            while os.path.lexists(out_path):
+                filename = f"{stem}_{suffix}{ext}"
+                out_path = os.path.join(input_dir, filename)
+                suffix += 1
+            os.replace(destination, out_path)
+    except ValueError as exc:
+        return web.Response(status=400, text=str(exc))
+    finally:
+        shutil.rmtree(session_dir, ignore_errors=True)
     log.info("CineStack H3 Director uploaded video to input/: %s", filename)
     return web.json_response({"name": filename, "subfolder": "", "type": "input"})
 
@@ -230,10 +249,11 @@ def _place_in_input_like_comfy_upload(temp_path: str, filename: str) -> tuple[st
     index = 1
     while True:
         candidate_path = os.path.join(input_dir, candidate_name)
-        if not os.path.exists(candidate_path):
+        if not os.path.lexists(candidate_path):
             os.replace(temp_path, candidate_path)
             return candidate_path, False
-        if _files_identical(candidate_path, temp_path):
+        safe_candidate = resolve_under_root(candidate_path, input_dir)
+        if safe_candidate is not None and _files_identical(safe_candidate, temp_path):
             os.remove(temp_path)
             return candidate_path, True
         candidate_name = f"{stem} ({index}){ext}"
@@ -331,38 +351,22 @@ async def minimax_prepare_reference_audio_chunk(request):
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", upload_id) or chunk_field is None:
             return web.Response(status=400, text="Invalid reference audio upload.")
         try:
-            chunk_index = int(post.get("chunk_index", 0))
-            total_chunks = int(post.get("total_chunks", 1))
-        except (TypeError, ValueError):
-            return web.Response(status=400, text="Invalid chunk index.")
-        if total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
-            return web.Response(status=400, text="Chunk index out of range.")
+            chunk_index, total_chunks = _chunk_indices(post)
+        except ValueError as exc:
+            return web.Response(status=400, text=str(exc))
         source_ext = os.path.splitext(filename)[1].lower()
         if source_ext not in AUDIO_EXTS | VIDEO_EXTS:
             return web.Response(status=400, text="Unsupported reference audio source format.")
 
         session_dir = os.path.join(REF_AUDIO_CHUNK_ROOT, upload_id)
-        os.makedirs(session_dir, exist_ok=True)
-        part_path = os.path.join(session_dir, f"{chunk_index:06d}.part")
-        with open(part_path, "wb") as out:
-            while True:
-                block = chunk_field.file.read(1024 * 1024)
-                if not block:
-                    break
-                out.write(block)
+        _write_upload_part(session_dir, chunk_index, chunk_field.file)
         if chunk_index + 1 < total_chunks:
             response = web.json_response({"status": "ok", "chunk_index": chunk_index})
             session_dir = ""
             return response
 
         source_path = os.path.join(session_dir, filename)
-        with open(source_path, "wb") as out:
-            for index in range(total_chunks):
-                part = os.path.join(session_dir, f"{index:06d}.part")
-                if not os.path.isfile(part):
-                    raise ValueError(f"Missing chunk {index}.")
-                with open(part, "rb") as src:
-                    shutil.copyfileobj(src, out)
+        _assemble_upload_parts(session_dir, total_chunks, source_path)
         if source_ext in AUDIO_EXTS:
             output_path, reused = await asyncio.to_thread(
                 _place_in_input_like_comfy_upload,
@@ -582,15 +586,55 @@ async def minimax_first_pass_cache_status(request):
         witness = external_witness_from_timeline_data(timeline_data)
         if witness:
             plan.external_groups_witness = witness
-        return web.json_response(
-            inspect_first_pass_cache(cache_key, plan, external_groups=witness)
-        )
+        result = inspect_first_pass_cache(cache_key, plan, external_groups=witness)
+        if "firstPassDraft" not in plan.raw:
+            from .submit_preflight import inspect_submit_preflight
+
+            result["submit_preflight"] = inspect_submit_preflight(cache_key, plan)
+        return web.json_response(result)
     except Exception as exc:
         log.warning("CineStack H3 Director first-pass cache inspection failed: %s", exc)
         return web.json_response(
             {"exists": False, "matches": False, "error": str(exc)},
             status=400,
         )
+
+
+def _first_pass_draft_project_key(request):
+    from .segment_cache import normalize_cache_name, resolve_segment_cache_key
+
+    node_id = request.query.get("node_id", "").strip()
+    cache_name = normalize_cache_name(request.query.get("cache_name"))
+    if not re.fullmatch(r"[0-9]+", node_id) or not cache_name:
+        raise ValueError("一采候选需要导演台节点 ID 和明确的缓存文件夹名。")
+    return resolve_segment_cache_key(cache_name, node_id)
+
+
+async def cinestack_list_first_pass_drafts(request):
+    from .first_pass_drafts import list_drafts
+
+    headers = {"Cache-Control": "no-store"}
+    try:
+        project_key = _first_pass_draft_project_key(request)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400, headers=headers)
+    drafts = await asyncio.to_thread(list_drafts, project_key)
+    return web.json_response({"drafts": drafts}, headers=headers)
+
+
+async def cinestack_get_first_pass_draft(request):
+    from .first_pass_drafts import get_draft
+
+    headers = {"Cache-Control": "no-store"}
+    try:
+        project_key = _first_pass_draft_project_key(request)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400, headers=headers)
+    try:
+        draft = await asyncio.to_thread(get_draft, project_key, request.match_info["draft_id"])
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=404, headers=headers)
+    return web.json_response({"draft": draft}, headers=headers)
 
 
 async def minimax_clear_segment_cache(request):
@@ -656,6 +700,8 @@ def register_routes() -> bool:
 
     routes = server.routes
     _register_route(routes, "GET", "/cinestack/h3/version", cinestack_version)
+    _register_route(routes, "GET", "/cinestack/h3/first_pass_drafts", cinestack_list_first_pass_drafts)
+    _register_route(routes, "GET", "/cinestack/h3/first_pass_drafts/{draft_id}", cinestack_get_first_pass_draft)
     _register_route(routes, "POST", "/cinestack/h3/upload_chunk", minimax_upload_video_chunk)
     _register_route(
         routes,

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import subprocess
 from typing import Any
@@ -81,15 +80,6 @@ def video_has_audio(path: str) -> bool | None:
         return b"audio" in res.stdout.lower()
     except subprocess.CalledProcessError:
         return False
-
-
-def _parse_ffmpeg_audio_info(stderr: str) -> tuple[int, int]:
-    match = re.search(r", (\d+) Hz, (\w+), ", stderr)
-    if match:
-        ar = int(match.group(1))
-        ac = {"mono": 1, "stereo": 2}.get(match.group(2), 2)
-        return ar, ac
-    return 44100, 2
 
 
 def _probe_audio_stream(path: str) -> tuple[int, int]:

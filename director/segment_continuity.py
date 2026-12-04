@@ -62,20 +62,9 @@ CONTINUITY_UNLOCK_FEATHER_LATENT = 0
 CONTINUITY_UNLOCK_START_MASK = 1.0
 CONTINUITY_UNLOCK_INIT_BLEND = 0.0
 # No multiplicative gain / long RGB blend (画面花 / 幻影).
-CONTINUITY_SEAM_SOFTEN_MAD = 99.0
-CONTINUITY_SEAM_SOFTEN_FRAMES = 0
-CONTINUITY_SEAM_SOFTEN_WEIGHT = 0.0
-CONTINUITY_OPENING_LAST_FRAME_BLEND = 0
-CONTINUITY_OPENING_LAST_FRAME_WEIGHT = 0.0
 CONTINUITY_FIRST_HANDOFF_BLEND = 0
 CONTINUITY_FIRST_HANDOFF_WEIGHT = 0.0
-CONTINUITY_TAIL_LUMA_BLEND = 0
-CONTINUITY_OPENING_EXPOSURE_SMOOTH = 0
 CONTINUITY_OPENING_EXPOSURE_SPIKE = 0.008
-CONTINUITY_OPENING_LUMA_BLEND = 0
-CONTINUITY_OPENING_LUMA_MIN_RATIO = 0.55
-CONTINUITY_OPENING_LUMA_MAX_RATIO = 1.8
-CONTINUITY_OPENING_LUMA_EPSILON = 0.015
 # Concat: additive luma ONLY — body0/hold→pop RGB caused 拖影+一顿一顿 (00035).
 CONTINUITY_SEAM_ADD_LUMA_FRAMES = 12
 CONTINUITY_SEAM_ADD_LUMA_MAX = 0.10
@@ -87,10 +76,6 @@ CONTINUITY_MICRO_SEAM_WEIGHT_MAX = 0.0
 CONTINUITY_MICRO_SEAM_SECOND_WEIGHT = 0.0
 CONTINUITY_MICRO_SEAM_THIRD_WEIGHT = 0.0
 CONTINUITY_MICRO_SEAM_MAD_SPAN = 8.0
-CONTINUITY_OPENING_Y_MAP_BLEND = 0
-CONTINUITY_OPENING_Y_MAP_WEIGHT = 0.0
-CONTINUITY_TAIL_SOFTEN_FRAMES = 0
-CONTINUITY_TAIL_SOFTEN_WEIGHT = 0.0
 CONTINUITY_HOLD_MAX_FRAMES = 0
 CONTINUITY_HOLD_MAD = 4.5
 CONTINUITY_HOLD_POP_JUMP_MAD = 10.0
@@ -451,175 +436,6 @@ def normalize_guide_luma_to_source(
     return (out * ratio).clamp(0.0, 1.0).to(dtype=guide.dtype)
 
 
-def _match_opening_luma_to_guide(
-    body: torch.Tensor,
-    guide: torch.Tensor,
-    *,
-    blend_frames: int = CONTINUITY_OPENING_LUMA_BLEND,
-) -> torch.Tensor:
-    """Deprecated path: fading gain on body opening caused post-seam brightness pump.
-
-    Kept for call-site compat; ``CONTINUITY_OPENING_LUMA_BLEND`` is 0. Prefer
-    ``_match_tail_luma_to_next``.
-    """
-    if (
-        body is None
-        or guide is None
-        or int(body.shape[0]) <= 0
-        or int(guide.shape[0]) <= 0
-        or int(blend_frames) <= 0
-    ):
-        return body
-    last = guide[-1]
-    if last.dim() == 4:
-        last = last[0]
-    if tuple(last.shape) != tuple(body[0].shape):
-        last = fit_canvas(last.unsqueeze(0), int(body.shape[2]), int(body.shape[1]))[0]
-    last_f = last.float()
-    body0 = body[0].float()
-    ref_mean = last_f.mean(dim=(0, 1)).clamp_min(1e-6)
-    body_mean = body0.mean(dim=(0, 1)).clamp_min(1e-6)
-    gain = (ref_mean / body_mean).clamp(
-        CONTINUITY_OPENING_LUMA_MIN_RATIO,
-        CONTINUITY_OPENING_LUMA_MAX_RATIO,
-    )
-    if float((gain - 1.0).abs().max().item()) < CONTINUITY_OPENING_LUMA_EPSILON:
-        return body
-    n = min(int(blend_frames), int(body.shape[0]))
-    out = body.clone()
-    for i in range(n):
-        t = float(i) / float(n - 1) if n > 1 else 0.0
-        g = gain * (1.0 - t) + torch.ones_like(gain) * t
-        out[i] = (out[i].float() * g).clamp(0.0, 1.0).to(dtype=out.dtype)
-    return out
-
-
-def _match_tail_luma_to_next(
-    prev: torch.Tensor,
-    nxt: torch.Tensor,
-    *,
-    blend_frames: int = CONTINUITY_TAIL_LUMA_BLEND,
-) -> torch.Tensor:
-    """Fade prev[-n:] per-channel mean toward next[0] (exposure only, no pose mix)."""
-    if (
-        prev is None
-        or nxt is None
-        or int(prev.shape[0]) <= 0
-        or int(nxt.shape[0]) <= 0
-        or int(blend_frames) <= 0
-    ):
-        return prev
-    first = nxt[0]
-    if first.dim() == 4:
-        first = first[0]
-    if tuple(first.shape) != tuple(prev[-1].shape):
-        first = fit_canvas(first.unsqueeze(0), int(prev.shape[2]), int(prev.shape[1]))[0]
-    ref_mean = first.float().mean(dim=(0, 1)).clamp_min(1e-6)
-    prev_mean = prev[-1].float().mean(dim=(0, 1)).clamp_min(1e-6)
-    gain = (ref_mean / prev_mean).clamp(
-        CONTINUITY_OPENING_LUMA_MIN_RATIO,
-        CONTINUITY_OPENING_LUMA_MAX_RATIO,
-    )
-    if float((gain - 1.0).abs().max().item()) < CONTINUITY_OPENING_LUMA_EPSILON:
-        return prev
-    n = min(int(blend_frames), int(prev.shape[0]))
-    out = prev.clone()
-    for i in range(n):
-        t = float(i) / float(n - 1) if n > 1 else 1.0
-        g = torch.ones_like(gain) * (1.0 - t) + gain * t
-        idx = -(n - i)
-        out[idx] = (out[idx].float() * g).clamp(0.0, 1.0).to(dtype=out.dtype)
-    log.info(
-        "Segment continuity: tail RGB gain (%.3f,%.3f,%.3f) over %df → next[0]",
-        float(gain[0]),
-        float(gain[1]),
-        float(gain[2]),
-        n,
-    )
-    return out
-
-
-def _smooth_opening_exposure(
-    body: torch.Tensor,
-    guide: torch.Tensor,
-    *,
-    blend_frames: int = CONTINUITY_OPENING_EXPOSURE_SMOOTH,
-) -> torch.Tensor:
-    """Rescale body[:n] so per-channel means follow guide[-1] → body[n] linearly.
-
-    SCAIL unlock often leaves body[0] matched then pops bright in 1–2 frames
-    (00011 dY +3..+6). A single gain on body[0] cannot fix that trajectory.
-    """
-    if (
-        body is None
-        or guide is None
-        or int(body.shape[0]) < 3
-        or int(guide.shape[0]) <= 0
-        or int(blend_frames) < 2
-    ):
-        return body
-    n = min(int(blend_frames), int(body.shape[0]) - 1)
-    if n < 2:
-        return body
-    last = guide[-1]
-    if last.dim() == 4:
-        last = last[0]
-    if tuple(last.shape) != tuple(body[0].shape):
-        last = fit_canvas(last.unsqueeze(0), int(body.shape[2]), int(body.shape[1]))[0]
-    start = last.float().mean(dim=(0, 1)).clamp_min(1e-6)
-    end = body[n].float().mean(dim=(0, 1)).clamp_min(1e-6)
-    # Skip if opening is already smooth (no post-seam brightness spike).
-    b0 = body[0].float().mean(dim=(0, 1))
-    b1 = body[min(1, n)].float().mean(dim=(0, 1))
-    b2 = body[min(2, n)].float().mean(dim=(0, 1))
-    spike = float(((b1 - b0).abs() + (b2 - b1).abs()).mean().item())
-    if spike < CONTINUITY_OPENING_EXPOSURE_SPIKE:
-        return body
-    out = body.clone()
-    for i in range(n):
-        t = float(i) / float(n)
-        target = start * (1.0 - t) + end * t
-        cur = out[i].float().mean(dim=(0, 1)).clamp_min(1e-6)
-        gain = (target / cur).clamp(
-            CONTINUITY_OPENING_LUMA_MIN_RATIO,
-            CONTINUITY_OPENING_LUMA_MAX_RATIO,
-        )
-        out[i] = (out[i].float() * gain).clamp(0.0, 1.0).to(dtype=out.dtype)
-    log.info(
-        "Segment continuity: opening exposure ramp %df (spike=%.3f)",
-        n,
-        spike,
-    )
-    return out
-
-
-def _adaptive_seam_soften(
-    body: torch.Tensor,
-    guide: torch.Tensor,
-) -> torch.Tensor:
-    """Disabled by default — RGB mix toward prev[-1] smeared detail (画面花)."""
-    if (
-        body is None
-        or guide is None
-        or int(body.shape[0]) <= 0
-        or int(guide.shape[0]) <= 0
-        or CONTINUITY_SEAM_SOFTEN_FRAMES <= 0
-        or CONTINUITY_SEAM_SOFTEN_WEIGHT <= 0
-    ):
-        return body
-    seam_mad = _frame_mad(guide[-1], body[0])
-    if seam_mad < CONTINUITY_SEAM_SOFTEN_MAD:
-        return body
-    extra = (seam_mad - CONTINUITY_SEAM_SOFTEN_MAD) / 50.0
-    weight = min(0.32, float(CONTINUITY_SEAM_SOFTEN_WEIGHT) + extra * 0.10)
-    return _blend_opening_toward_last_frame(
-        body,
-        guide,
-        blend_frames=int(CONTINUITY_SEAM_SOFTEN_FRAMES),
-        max_weight=weight,
-    )
-
-
 def _additive_opening_luma(
     body: torch.Tensor,
     guide: torch.Tensor,
@@ -946,35 +762,6 @@ def _frame_mad(a: torch.Tensor, b: torch.Tensor) -> float:
         aa = aa.unsqueeze(0)
         bb = bb.unsqueeze(0)
     return _proxy_mad(aa, bb)
-
-
-def _soft_pull_opening_luma_map(
-    body: torch.Tensor,
-    guide: torch.Tensor,
-    *,
-    blend_frames: int = CONTINUITY_OPENING_Y_MAP_BLEND,
-    max_weight: float = CONTINUITY_OPENING_Y_MAP_WEIGHT,
-) -> torch.Tensor:
-    """Pull body opening luma toward guide[-1]; keep body chroma (less pose ghost)."""
-    n = min(int(blend_frames), int(body.shape[0]) if body is not None else 0)
-    if n <= 0 or guide is None or int(guide.shape[0]) <= 0 or max_weight <= 0:
-        return body
-    out = body.clone()
-    last = guide[-1]
-    if last.dim() == 4:
-        last = last[0]
-    if tuple(last.shape) != tuple(out[0].shape):
-        last = fit_canvas(last.unsqueeze(0), int(out.shape[2]), int(out.shape[1]))[0]
-    coeffs = out.new_tensor([0.299, 0.587, 0.114])
-    y_last = (last.float() * coeffs).sum(dim=-1)
-    for i in range(n):
-        w = float(max_weight) * (1.0 - float(i) / float(n))
-        pix = out[i].float()
-        y_b = (pix * coeffs).sum(dim=-1)
-        y_t = y_b * (1.0 - w) + y_last * w
-        scale = (y_t / y_b.clamp_min(1e-6)).unsqueeze(-1)
-        out[i] = (pix * scale).clamp(0.0, 1.0).to(dtype=out.dtype)
-    return out
 
 
 def _unfreeze_held_tail(
@@ -1334,37 +1121,6 @@ def _ease_opening_spikes(
     return out
 
 
-def _blend_tail_toward_next_first(
-    prev: torch.Tensor,
-    nxt: torch.Tensor,
-    *,
-    blend_frames: int = CONTINUITY_TAIL_SOFTEN_FRAMES,
-    max_weight: float = CONTINUITY_TAIL_SOFTEN_WEIGHT,
-) -> torch.Tensor:
-    """Nudge prev[-n:] toward next[0] only — never lerp prev[-n:] into next[:n]."""
-    if (
-        prev is None
-        or nxt is None
-        or int(prev.shape[0]) <= 0
-        or int(nxt.shape[0]) <= 0
-        or int(blend_frames) <= 0
-        or max_weight <= 0
-    ):
-        return prev
-    first = nxt[0]
-    if first.dim() == 4:
-        first = first[0]
-    if tuple(first.shape) != tuple(prev[-1].shape):
-        first = fit_canvas(first.unsqueeze(0), int(prev.shape[2]), int(prev.shape[1]))[0]
-    n = min(int(blend_frames), int(prev.shape[0]))
-    out = prev.clone()
-    first = first.to(device=out.device, dtype=out.dtype)
-    for i in range(n):
-        w = float(max_weight) * (1.0 - float(i) / float(n))
-        out[-(i + 1)] = first * w + out[-(i + 1)] * (1.0 - w)
-    return out
-
-
 def prepend_continuity_source(
     clip_frames: torch.Tensor,
     prev_output: torch.Tensor | None,
@@ -1703,27 +1459,6 @@ def apply_scail_continuity_core(
     """SCAIL is Wan-only; MiniMax H3 uses last-frame handoff in executor."""
     del plan, seg, prev_output, vae, width, height, ref_max_size, source_luma_ref
     return positive, negative, latent, None
-
-
-def _blend_opening_toward_last_frame(
-    body: torch.Tensor,
-    guide: torch.Tensor,
-    *,
-    blend_frames: int = CONTINUITY_OPENING_LAST_FRAME_BLEND,
-    max_weight: float = CONTINUITY_OPENING_LAST_FRAME_WEIGHT,
-) -> torch.Tensor:
-    """Nudge body head toward prev's last frame only — never replay prev[-n:]."""
-    n = min(int(blend_frames), int(body.shape[0]))
-    if n <= 0 or guide is None or int(guide.shape[0]) <= 0 or max_weight <= 0:
-        return body
-    out = body.clone()
-    last = guide[-1:].to(device=out.device, dtype=out.dtype)
-    if last.shape[1:] != out.shape[1:]:
-        last = fit_canvas(last, int(out.shape[2]), int(out.shape[1]))
-    for i in range(n):
-        w = float(max_weight) * (1.0 - float(i) / float(n))
-        out[i] = last[0] * w + out[i] * (1.0 - w)
-    return out
 
 
 def trim_decoded_for_continuity(

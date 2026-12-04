@@ -120,6 +120,22 @@ def fit_video_long_edge(frames: torch.Tensor, max_edge: int, stride: int = 32) -
     return torch.cat(chunks, dim=0)
 
 
+def fit_source_image(
+    img: torch.Tensor,
+    *,
+    width: int,
+    height: int,
+    output_mode: str,
+    ref_max_size: int,
+) -> torch.Tensor:
+    """Prepare a source image on the selected canvas or at the reference size."""
+    if img.ndim == 3:
+        img = img.unsqueeze(0)
+    if output_mode == "fixed":
+        return fit_canvas(img, width, height)
+    return fit_video_long_edge(img, ref_max_size)
+
+
 def pad_frames_to_canvas(
     frames: torch.Tensor,
     width: int,

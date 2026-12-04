@@ -1,6 +1,6 @@
 # Comfy Registry 发布准备 / Release preparation
 
-当前候选版本 **0.6.11**。仅推送 GitHub，**尚未发布官方 Registry**。Publisher 为 [`cinestack`](https://registry.comfy.org/zh/publishers/cinestack)，包 ID 为 `cinestack-h3`。
+当前版本 **0.7.0**。可安装状态以 [Registry 节点页](https://registry.comfy.org/publishers/cinestack/nodes/cinestack-h3)为准。Publisher 为 [`cinestack`](https://registry.comfy.org/zh/publishers/cinestack)，包 ID 为 `cinestack-h3`。
 
 ## 已准备与检查
 
@@ -35,7 +35,7 @@ Windows 把最后路径换成临时目录的绝对路径，并使用 `python -X 
 - Windows 整合包、Linux GPU、同时安装上游插件的完整生成验收仍待完成。macOS CPU 启动只验证导入和界面，不代表支持本地 H3 GPU 生成。
 - 可选人脸能力依赖 ultralytics/OpenCV；不要为了安装本插件无条件替换已有 CUDA/PyTorch。独立环境安装失败时记录依赖解析日志。
 
-## 正式上架前仍须完成
+## 发布检查与实机验收
 
 - [ ] GPU 运行五段示例：独立 seed、严格仅二采、缺缓存拒绝、只重做第 3 段、两侧连贯与断开连线。
 - [ ] 滚动模式的一采/最终文件、音轨、帧数和整片/选段导出；系统内存趋势与峰值。
@@ -43,10 +43,10 @@ Windows 把最后路径换成临时目录的绝对路径，并使用 `python -X 
 - [ ] Windows/Linux 目标环境与可选扩展联用验收，记录明确支持范围。
 - [ ] 审核候选压缩包文件列表、运行 CI 的同一提交和版本；确认 Registry ID 仍可用。
 - [ ] 确认 Publisher 密钥可用、图标/横幅等展示资料（可选）与描述真实。
-- [ ] 用户明确允许发布后，手动运行 Publish to Comfy Registry；再从 Registry 全新安装检查。此次不执行。
+- [ ] 使用有发布权限的账号手动运行 Publish to Comfy Registry，并确认对应版本是否可安装。
 
 官方资料（2026-10-17 核对）：[发布流程](https://docs.comfy.org/registry/publishing)、[元数据规范](https://docs.comfy.org/registry/specifications)、[节点标准](https://docs.comfy.org/registry/standards)。CPU/浏览器检查不能代替 GPU 验收，也不能代替 Registry 自身审核。
 
 ## English
 
-0.6.11 is a GitHub-only release candidate. The offline packaging check uses the official CLI packer and validates extracted runtime assets. Publishing remains a manual action, gated by CI, matching version and a configured Registry token. GPU acceptance, target Windows/Linux validation, existing-cache reuse and Registry install verification remain release gates; none are implied by the CPU or browser tests. Follow the five-shot guide and record evidence before explicitly authorizing publication.
+The current release is 0.7.0. Use the Registry node page to check availability. The offline packaging check uses the official CLI packer and validates extracted runtime assets. Publishing remains a manual action, gated by CI, matching version and a configured Registry token. Use the five-shot guide to record separate GPU and target Windows/Linux acceptance. CPU and browser tests cover software behavior, including cache reuse in the regression fixture.

@@ -10,7 +10,9 @@ from pathlib import Path
 import subprocess
 
 import torch
+import folder_paths
 
+from ..lib.managed_paths import resolve_under_root
 from .segment_continuity import is_continuity_active
 from .h3_motion_context import CONTEXT_FRAME_CHOICES, snap_context_frames
 
@@ -75,17 +77,13 @@ def _video_window(path, start, count, width, height):
     return torch.frombuffer(bytearray(proc.stdout), dtype=torch.uint8).reshape(count, height, width, 3).float().div_(255)
 
 
-def load_boundary(node_id, seg, plan, side, *, entries=None):
-    """Read a small sidecar, mmap old RGB, or stream a saved video range.
-
-    Never fall back to loading/decoding a whole neighbouring AV latent.
-    Metadata changes caused by sampling options are allowed, source changes aren't.
-    """
+def _boundary_metadata(node_id, seg, plan):
     from . import segment_cache as cache
+    from .execution_mode import director_execution_mode
+
     root = cache._cache_dir_or_none(node_id) if node_id else None
     if root is None:
         raise ValueError("缓存目录不存在")
-    from .execution_mode import director_execution_mode
     first_pass = director_execution_mode(plan) == "first_pass"
     stem = root / (f"seg_{seg.index:04d}" + (".pre" if first_pass else ""))
     meta_path = Path(str(stem) + ".meta.json")
@@ -93,6 +91,40 @@ def load_boundary(node_id, seg, plan, side, *, entries=None):
     meta = _json(meta_path) if meta_path.is_file() else None
     if meta is not None and cache.source_identity_changed(meta, expected):
         raise ValueError("源视频已变化，邻段缓存不属于当前源视频")
+    return root, stem, meta, expected, first_pass
+
+
+def _indexed_boundary(entries, root, seg, expected, first_pass):
+    from .segment_cache import source_identity_changed
+
+    if entries is None:
+        index = root / "rolling_videos.json"
+        entries = _json(index).get("segments", {}) if index.is_file() else {}
+    record = entries.get(str(seg.index), {})
+    if source_identity_changed(record.get("identity"), expected):
+        raise ValueError("滚动视频源身份与当前源视频不一致")
+    clip = record.get("first") if first_pass else (record.get("final") or record.get("first"))
+    if clip:
+        output = Path(folder_paths.get_output_directory())
+        source = resolve_under_root(output / clip["path"], output)
+        if source is None or source.suffix.lower() != ".mp4" or not source.is_file() or _stamp(source) != clip.get("stamp"):
+            raise ValueError("邻段滚动视频不在 ComfyUI 输出目录内，或文件缺失、已被替换")
+        clip = {**clip, "path": str(source)}
+    return clip
+
+
+_MISSING_BOUNDARY = "缺少可读取的首尾画面缓存；只有 AV latent 不会整段解码，请恢复旧视频索引/完整 manifest 或先生成该邻段"
+
+
+def load_boundary(node_id, seg, plan, side, *, entries=None):
+    """Read a small sidecar, mmap old RGB, or stream a saved video range.
+
+    Never fall back to loading/decoding a whole neighbouring AV latent.
+    Metadata changes caused by sampling options are allowed, source changes aren't.
+    """
+    from . import segment_cache as cache
+
+    root, stem, meta, expected, first_pass = _boundary_metadata(node_id, seg, plan)
     path = Path(str(stem) + ".boundary.pt")
     n = snap_context_frames(plan.continuity_overlap_frames) if side == "tail" else 1
     if path.is_file():
@@ -138,22 +170,14 @@ def load_boundary(node_id, seg, plan, side, *, entries=None):
             count = min(n, length)
             return _video_window(movie, (int(handoff.get("trim_frames") or 0) if first_pass else 0) + (length - count if side == "tail" else 0),
                                  count, int(plan.width), int(plan.height)), None
-    if entries is None:
-        index = root / "rolling_videos.json"
-        entries = _json(index).get("segments", {}) if index.is_file() else {}
-    record = entries.get(str(seg.index), {})
-    if cache.source_identity_changed(record.get("identity"), expected):
-        raise ValueError("滚动视频源身份与当前源视频不一致")
-    clip = record.get("first") if first_pass else (record.get("final") or record.get("first"))
+    clip = _indexed_boundary(entries, root, seg, expected, first_pass)
     if clip:
         source = Path(clip["path"])
-        if not source.is_file() or _stamp(source) != clip.get("stamp"):
-            raise ValueError("邻段滚动视频文件缺失或已被替换")
         length = int(clip["frames"])
         count = min(n, length)
         start = int(clip["start_frame"]) + (length - count if side == "tail" else 0)
         return _video_window(source, start, count, int(plan.width), int(plan.height)), None
-    raise ValueError("缺少可读取的首尾画面缓存；只有 AV latent 不会整段解码，请恢复旧视频索引/完整 manifest 或先生成该邻段")
+    raise ValueError(_MISSING_BOUNDARY)
 
 
 def constraint_problem(node_id, seg, plan):
@@ -172,6 +196,53 @@ def constraint_problem(node_id, seg, plan):
     return None
 
 
+def _unselected_connections(plan, seg, selected):
+    state = links(plan, seg)
+    for side, offset, part in (("left", -1, "tail"), ("right", 1, "head")):
+        other = seg.index + offset
+        if state[side] and other not in selected:
+            yield side, plan.segments[other], part
+
+
+def inspect_required_boundaries(node_id, plan, *, entries=None, pending_indices=frozenset()):
+    """Find definite first-pass neighbour errors without reading pixel/latent payloads."""
+    selected = plan.run_indices
+    if selected is None:
+        return []
+    issues = []
+    for seg in plan.segments:
+        if seg.index not in selected:
+            continue
+        for side, other, _ in _unselected_connections(plan, seg, selected):
+            try:
+                root, stem, meta, expected, first_pass = _boundary_metadata(node_id, other, plan)
+                if Path(str(stem) + ".boundary.pt").is_file():
+                    continue
+                if meta is not None:
+                    if Path(str(stem) + ".pt").is_file():
+                        continue
+                    if Path(str(stem) + ".frames.mkv").is_file():
+                        handoff_path = Path(str(stem) + ".handoff.json")
+                        handoff = _json(handoff_path) if handoff_path.is_file() else {}
+                        if int(handoff.get("export_frames") or 0) > 0:
+                            continue
+                if other.index in pending_indices:
+                    continue  # A supplied legacy manifest may fill this slot at execution.
+                clip = _indexed_boundary(entries, root, other, expected, first_pass)
+                if not clip:
+                    raise ValueError(_MISSING_BOUNDARY)
+                if int(clip["start_frame"]) < 0 or int(clip["frames"]) < 1:
+                    raise ValueError("无效的衔接帧区间")
+            except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+                number, neighbour = seg.timeline_index + 1, other.timeline_index + 1
+                direction = "左" if side == "left" else "右"
+                boundary = "end" if side == "left" else "start"
+                issues.append({"code": "neighbor_missing", "segment": number, "neighbor": neighbour, "side": side,
+                               "message": f"第 {number} 段{direction}接点需要第 {neighbour} 段缓存：{exc}",
+                               "message_en": f"Shot {number} needs the cached {boundary} of shot {neighbour} for its {side} connection."})
+    return issues
+
+
 def preflight(node_id, plan, *, entries=None):
     from .refine_pack import refine_only_enabled, confirm_first_pass_enabled, refine_will_sample
     from .segment_cache import first_pass_cache_problem
@@ -186,16 +257,12 @@ def preflight(node_id, plan, *, entries=None):
         if ((confirm_first_pass_enabled(plan) and refine_will_sample(plan, seg)) or face_refine_enabled(plan)):
             if first_pass_cache_problem(node_id, seg, plan) is None:
                 continue
-        state = links(plan, seg)
-        for side, offset, part in (("left", -1, "tail"), ("right", 1, "head")):
-            other = seg.index + offset
-            if not state[side] or other in selected:
-                continue
+        for side, other, part in _unselected_connections(plan, seg, selected):
             try:
-                window = load_boundary(node_id, plan.segments[other], plan, part, entries=entries)
+                window = load_boundary(node_id, other, plan, part, entries=entries)
                 del window
             except Exception as exc:
-                errors.append(f"第 {seg.index + 1} 段{'左' if side == 'left' else '右'}接点，需要第 {other + 1} 段缓存：{exc}")
+                errors.append(f"第 {seg.index + 1} 段{'左' if side == 'left' else '右'}接点，需要第 {other.index + 1} 段缓存：{exc}")
     if errors:
         raise ValueError("段间连接检查失败，未开始采样：\n" + "\n".join(errors)
                          + "\n请恢复对应缓存、将该邻段纳入生成，或明确断开对应连接线。")

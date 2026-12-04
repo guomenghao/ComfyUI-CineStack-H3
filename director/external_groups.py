@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from ..lib.image_prep import assert_cineStack_canvas, fit_canvas, fit_video_long_edge, resolve_output_dimensions
+from ..lib.image_prep import assert_cineStack_canvas, fit_source_image, resolve_output_dimensions
 from ..lib.ref_audios import MAX_REFERENCE_AUDIOS
 from ..lib.ref_images import MAX_REFERENCE_IMAGES
 from ..lib.ref_videos import MAX_REFERENCE_VIDEOS
@@ -274,21 +274,6 @@ def _as_audio(audio: Any) -> dict | None:
     if audio.get("waveform") is None:
         return None
     return audio
-
-
-def _fit_image(
-    img: torch.Tensor,
-    *,
-    width: int,
-    height: int,
-    output_mode: str,
-    ref_max_size: int,
-) -> torch.Tensor:
-    if img.ndim == 3:
-        img = img.unsqueeze(0)
-    if output_mode == "fixed":
-        return fit_canvas(img, width, height)
-    return fit_video_long_edge(img, ref_max_size)
 
 
 def infer_i2v_kind(first_frame, last_frame) -> str:
@@ -715,14 +700,14 @@ def build_plan_from_external_groups(
 
             if first is not None or last is not None:
                 start_img = (
-                    _fit_image(
+                    fit_source_image(
                         first, width=seg_w, height=seg_h, output_mode=seg_mode, ref_max_size=ref_max
                     )
                     if first is not None
                     else None
                 )
                 end_img = (
-                    _fit_image(
+                    fit_source_image(
                         last, width=seg_w, height=seg_h, output_mode=seg_mode, ref_max_size=ref_max
                     )
                     if last is not None
@@ -795,7 +780,7 @@ def build_plan_from_external_groups(
                 refs = merge_indexed_refs(common_fitted, refs)
             ref_videos = []
             for idx, frames in sorted((g.get("ref_videos") or {}).items()):
-                fitted = _fit_image(
+                fitted = fit_source_image(
                     frames, width=seg_w, height=seg_h, output_mode=seg_mode, ref_max_size=ref_max
                 )
                 ref_videos.append(

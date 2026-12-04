@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
+from pathlib import Path, PureWindowsPath
 from typing import Any, Sequence
 
 import numpy as np
@@ -14,6 +15,7 @@ import torch
 import folder_paths
 
 from .image_prep import resolve_output_dimensions
+from .managed_paths import resolve_under_root
 
 log = logging.getLogger("ComfyUI-CineStack-H3.video_io")
 
@@ -32,22 +34,27 @@ def _require_cv2():
 
 def resolve_video_path(video: dict) -> str:
     """Resolve timeline video metadata to an absolute path under ComfyUI input."""
-    video_file = (video.get("videoFile") or video.get("fileName") or "").strip()
+    video_file = str(video.get("videoFile") or video.get("fileName") or "").strip().replace("\\", "/")
     if not video_file:
         raise ValueError("No video file in CineStack H3 Director timeline.")
 
-    base = folder_paths.get_input_directory()
-    subfolder = (video.get("subfolder") or "").strip().replace("\\", "/")
-
+    base = Path(folder_paths.get_input_directory())
+    requested = Path(video_file)
+    subfolder = str(video.get("subfolder") or "").strip().replace("\\", "/")
     candidates = []
-    if subfolder and not video_file.startswith(subfolder):
-        candidates.append(os.path.join(base, subfolder, os.path.basename(video_file)))
-    candidates.append(os.path.join(base, video_file.replace("/", os.sep)))
-    candidates.append(os.path.join(base, os.path.basename(video_file)))
+    if requested.is_absolute():
+        candidates.append(requested)
+    elif not PureWindowsPath(video_file).drive and ".." not in requested.parts:
+        if subfolder and not video_file.startswith(subfolder.rstrip("/") + "/"):
+            candidates.append(base / subfolder / requested.name)
+        candidates.append(base / requested)
+        if not subfolder or resolve_under_root(base / subfolder, base) is not None:
+            candidates.append(base / requested.name)
 
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    for candidate in candidates:
+        path = resolve_under_root(candidate, base)
+        if path is not None and path.is_file():
+            return str(path)
 
     raise ValueError(f"Video file not found in ComfyUI input: {video_file}")
 

@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-04
+
+- Save full-timeline first-pass drafts independently, compare the original files, and refine only the selected draft. Preserve the chosen source and write the final result separately.
+- Keep checked shots attached to their original shot identities after deletion or reordering. Separate the canvas and draft Run buttons, display the actual SaveVideo target, and check missing adjacent or unselected output files before the queue.
+- Share the chunked upload transport for video, image batches, and Director packs. Publish assembled files atomically and preserve existing files on a naming collision.
+- Separate submit checks and final delivery from the sampling loop. Consolidate stage frame references and release sampling hooks and buffers when setup fails.
+- Restrict media and legacy rolling inputs to their configured ComfyUI directories, while preserving supported node ports and cache formats.
 
 - Crop and restore the model-side H3 video denoise mask with each spatial tile. This addresses SelfLift failures when a segment uses the previous segment as a guide. Based on [upstream #284](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/pull/284).
 - Support Director pack import and video, image-batch and reference-audio uploads when ComfyUI is opened over plain HTTP on a LAN. Based on [upstream #295](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/pull/295).

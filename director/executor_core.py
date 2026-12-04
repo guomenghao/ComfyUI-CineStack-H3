@@ -14,6 +14,8 @@ from ..lib.image_prep import assert_cineStack_canvas, fit_canvas, fit_video_long
 from ..lib.task_modes import SUPPORTED_TASK_KEYS
 from ..nodes.conditioning import run_cineStack_conditioning
 from .core_sampling import ShiftedModelCache, sample_single_stage
+from .executor_delivery import DeliveryFrames, finish_file_delivery, finish_image_delivery
+from .first_pass_drafts import DraftRun, parse_draft_intent
 from .memory_diagnostics import MemoryDiagnostics
 from .selflift.pack import (
     selflift_enabled,
@@ -83,6 +85,7 @@ from .segment_cache import (
     load_segment_av_latent,
     load_segment_cache,
     load_segment_handoff_meta,
+    normalize_cache_name,
     prune_segment_cache,
     resolve_segment_cache_key,
     save_first_pass_cache,
@@ -362,15 +365,10 @@ def _poster_frame(tensor: torch.Tensor | None, *, tiny: bool = False) -> torch.T
 
 def _release_segment_pixels(
     index: int,
+    stages: tuple[DeliveryFrames, DeliveryFrames, DeliveryFrames],
+    refine_passes: dict[int, list[tuple[str, torch.Tensor]]],
+    run_pos: int | None,
     *,
-    completed_outputs: dict[int, torch.Tensor],
-    completed_pre_refine: dict[int, torch.Tensor],
-    completed_refine_passes: dict[int, list[tuple[str, torch.Tensor]]],
-    segment_outputs: list[torch.Tensor],
-    segment_pre_refine: list[torch.Tensor],
-    progress_pos: dict[int, int],
-    completed_pre_face: dict[int, torch.Tensor] | None = None,
-    segment_pre_face: list[torch.Tensor] | None = None,
     tiny: bool = False,
 ) -> bool:
     """Drop full-resolution pixels for a finished predecessor. Audio stays.
@@ -381,32 +379,21 @@ def _release_segment_pixels(
     idx = int(index)
     if idx < 0:
         return False
-    chunk = completed_outputs.pop(idx, None)
-    pre = completed_pre_refine.pop(idx, None)
-    pre_face = completed_pre_face.pop(idx, None) if completed_pre_face is not None else None
-    completed_refine_passes.pop(idx, None)
-    run_pos = progress_pos.get(idx)
+    final, first, face_pre = stages
+    chunk = final.completed.pop(idx, None)
+    pre = first.completed.pop(idx, None)
+    pre_face = face_pre.completed.pop(idx, None)
+    refine_passes.pop(idx, None)
     had = chunk is not None or pre is not None or pre_face is not None
-    if run_pos is not None and run_pos < len(segment_outputs):
-        src = chunk if chunk is not None else segment_outputs[run_pos]
-        poster = _poster_frame(src, tiny=tiny)
-        segment_outputs[run_pos] = poster
-        if run_pos < len(segment_pre_refine):
-            if pre is chunk:
-                segment_pre_refine[run_pos] = poster
-            else:
-                segment_pre_refine[run_pos] = _poster_frame(
-                    pre if pre is not None else segment_pre_refine[run_pos], tiny=tiny
+    if run_pos is not None and run_pos < len(final.selected):
+        poster = _poster_frame(chunk if chunk is not None else final.selected[run_pos], tiny=tiny)
+        final.selected[run_pos] = poster
+        for stage, frames in ((first, pre), (face_pre, pre_face)):
+            if run_pos < len(stage.selected):
+                stage.selected[run_pos] = poster if frames is chunk else _poster_frame(
+                    frames if frames is not None else stage.selected[run_pos], tiny=tiny
                 )
-        if segment_pre_face is not None and run_pos < len(segment_pre_face):
-            if pre_face is chunk:
-                segment_pre_face[run_pos] = poster
-            else:
-                segment_pre_face[run_pos] = _poster_frame(
-                    pre_face if pre_face is not None else segment_pre_face[run_pos], tiny=tiny
-                )
-        had = True
-    elif chunk is not None or pre is not None or pre_face is not None:
+        del frames
         had = True
     if had:
         del chunk, pre, pre_face
@@ -478,6 +465,18 @@ def _execute_director_plan_core(
     plan.sample_sigmas_linked = first_pass_sigmas is not None
     plan.sample_shift_video = float(shift_video)
     plan.sample_shift_audio = float(shift_audio)
+    draft = None
+    draft_raw = getattr(plan, "_draft_timeline", None) or plan.raw
+    intent = parse_draft_intent(draft_raw)
+    if intent is not None:
+        if not normalize_cache_name(cache_name) or not progress_node_id:
+            raise ValueError("一采候选需要填写有效的「缓存文件夹名」并使用同一个导演台节点。")
+        draft = DraftRun(intent, node_id, plan, draft_raw, execution_mode,
+                         prompt=getattr(plan, "_draft_prompt", None),
+                         node_id=getattr(plan, "_draft_node_id", None),
+                         from_prompt=hasattr(plan, "_draft_timeline"))
+        node_id = draft.write_key
+    first_pass_key = draft.source_key if draft else node_id
     audio_mode = resolve_audio_mode(plan)
     decode_audio = audio_mode == AUDIO_MODE_GENERATE
     # UI toggle on the player bar (timeline.liveTaePreview); default off.
@@ -488,9 +487,12 @@ def _execute_director_plan_core(
     all_segments = plan.segments
     # Strict preflight must precede pruning, export creation and any sampling.
     if refine_only_enabled(plan):
-        validate_refine_only_cache(node_id, plan)
+        validate_refine_only_cache(first_pass_key, plan)
     if low_memory:
         validate_low_memory(plan, node_id)
+    if draft:
+        plan._active_draft_run = draft
+        draft.start()
     rolling_store = RollingStore(plan, node_id) if rolling else None
     junction_entries = rolling_store.entries if rolling_store else None
     junctions.preflight(node_id, plan, entries=junction_entries)
@@ -515,13 +517,11 @@ def _execute_director_plan_core(
     timeline_seg_total = max(timeline_seg_total, len(all_segments))
 
     merged_outputs: dict[str, torch.Tensor] = {}
-    output_chunks: list[torch.Tensor] = []
-    output_pre_chunks: list[torch.Tensor] = []
-    output_pre_face_chunks: list[torch.Tensor] = []
-    output_segments: list = []  # plans aligned 1:1 with output_chunks (skips omitted)
-    segment_outputs: list[torch.Tensor] = []
-    segment_pre_refine: list[torch.Tensor] = []
-    segment_pre_face: list[torch.Tensor] = []
+    final_frames = DeliveryFrames(selected=[], timeline=[], completed={})
+    first_frames = DeliveryFrames(selected=[], timeline=[], completed={})
+    face_pre_frames = DeliveryFrames(selected=[], timeline=[], completed={})
+    frame_stages = (final_frames, first_frames, face_pre_frames)
+    output_segments: list = []  # plans aligned 1:1 with timeline frames (skips omitted)
     segment_audios: list[dict[str, Any]] = []
     skipped_no_cache: list[int] = []
     reports: list[str] = [plan_summary(plan), "", "Execution path: ComfyUI official MiniMax H3"]
@@ -633,9 +633,6 @@ def _execute_director_plan_core(
             "(no motion-context pin/patch/trim; r2v/v2v/rv2v use stock ReferenceToVideo)."
         )
 
-    completed_outputs: dict[int, torch.Tensor] = {}
-    completed_pre_refine: dict[int, torch.Tensor] = {}
-    completed_pre_face: dict[int, torch.Tensor] = {}
     completed_refine_passes: dict[int, list[tuple[str, torch.Tensor]]] = {}
     completed_av_latents: dict[int, dict] = {}
     completed_first_pass_av: dict[int, dict] = {}
@@ -661,15 +658,18 @@ def _execute_director_plan_core(
         if not diagnostics.enabled:
             return
         diagnostics.record(stage, segment, {
-            "frames": (completed_outputs, completed_pre_refine, completed_pre_face,
-                       completed_refine_passes, segment_outputs, segment_pre_refine, segment_pre_face),
+            "frames": (
+                final_frames.completed, first_frames.completed, face_pre_frames.completed,
+                completed_refine_passes,
+                final_frames.selected, first_frames.selected, face_pre_frames.selected,
+            ),
             "merge_outputs": merged_outputs,
-            "export_lists": (output_chunks, output_pre_chunks, output_pre_face_chunks),
+            "export_lists": (final_frames.timeline, first_frames.timeline, face_pre_frames.timeline),
             "latents": (completed_av_latents, completed_first_pass_av, completed_low_carry),
             "audio": (completed_audios, segment_audios),
             "plan_inputs": plan,
             "current_locals": current,
-        }, frame_slots=len(completed_outputs), latent_slots=len(completed_av_latents),
+        }, frame_slots=len(final_frames.completed), latent_slots=len(completed_av_latents),
            first_pass_slots=len(completed_first_pass_av), audio_slots=len(completed_audios),
            shifted_model_records=len(shift_cache._items), **counters)
 
@@ -679,17 +679,18 @@ def _execute_director_plan_core(
         if rolling_run is None or index not in rolling_run.pending:
             return
         previous = all_segments[index]
-        frames = completed_outputs[index]
+        frames = final_frames.completed[index]
         if rolling_run.pending[index].get("handoff") != completed_av_handoff.get(index):
             update_rolling_handoff(node_id, previous, plan, completed_av_handoff.get(index),
                                    completed_audios.get(index))
         junctions.save_boundary(node_id, previous, plan, frames, completed_audios.get(index))
-        junctions.save_boundary(node_id, previous, plan, completed_pre_refine.get(index),
-                                completed_audios.get(index) if execution_mode == "first_pass" else None, first_pass=True)
+        if not draft or draft.capturing:
+            junctions.save_boundary(node_id, previous, plan, first_frames.completed.get(index),
+                                    completed_audios.get(index) if execution_mode == "first_pass" else None, first_pass=True)
         _mem("encode_before", previous.timeline_index + 1)
         try:
-            rolling_run.flush(previous, frames, completed_pre_refine.get(index),
-                completed_pre_face.get(index) if export_pre_face_refine else None,
+            rolling_run.flush(previous, frames, first_frames.completed.get(index),
+                face_pre_frames.completed.get(index) if export_pre_face_refine else None,
                 completed_audios.get(index))
         finally:
             # Source/fallback audio can be materialized again during delayed
@@ -697,6 +698,161 @@ def _execute_director_plan_core(
             _release_segment_file_ref_audios(plan, previous)
         _mem("encode_after", previous.timeline_index + 1)
         reports.append(f"Segment {previous.timeline_index + 1}: rolling stream committed ({frames.shape[0]} frames)")
+
+    def _trim_previous_export(prev_idx: int, prev_export_trim: int, *, hold_after_first: bool) -> int:
+        """Synchronize a phase-aligned predecessor's live clips and saved outputs."""
+        if prev_export_trim <= 0:
+            return 0
+        if prev_idx not in run_indices:
+            reports.append(f"Segment {prev_idx + 1}: 未选段保留已有视频长度，不重写其裁剪记录；请检查替换接点。")
+            return 0
+
+        fps = float(plan.frame_rate or 24)
+        prev_seg = next((seg for seg in all_segments if seg.index == prev_idx), None)
+        prev_chunk = final_frames.completed.get(prev_idx)
+        if prev_chunk is None and prev_idx >= 0 and prev_seg is not None:
+            # An exported predecessor may already have been released.
+            prev_chunk = load_segment_cache(node_id, prev_seg, plan, allow_stale=True)
+            if prev_chunk is not None:
+                final_frames.completed[prev_idx] = prev_chunk
+                if prev_idx not in completed_audios:
+                    lazy_audio = load_segment_audio(node_id, prev_seg, plan, allow_stale=True)
+                    if lazy_audio is not None:
+                        completed_audios[prev_idx] = lazy_audio
+        if prev_chunk is None:
+            log.warning(
+                "Director continuity: phase-align wanted to trim %df from "
+                "seg #%d but prev export was unavailable — seam may echo.",
+                prev_export_trim,
+                prev_idx + 1,
+            )
+            return 0
+
+        prev_chunk, prev_audio_trim = trim_export_tail(
+            prev_chunk, completed_audios.get(prev_idx), prev_export_trim, fps=fps,
+        )
+        final_frames.completed[prev_idx] = prev_chunk
+        segment_export_lengths[prev_idx] = int(prev_chunk.shape[0])
+        if prev_audio_trim is not None:
+            completed_audios[prev_idx] = prev_audio_trim
+        # Selected clips and the dense timeline use different positions.
+        run_pos = progress_pos.get(prev_idx)
+        if run_pos is not None:
+            if run_pos < len(final_frames.selected):
+                final_frames.selected[run_pos] = prev_chunk
+            if prev_audio_trim is not None and run_pos < len(segment_audios):
+                segment_audios[run_pos] = prev_audio_trim
+        timeline_pos = None
+        if plan.export_mode == "all":
+            timeline_pos = next(
+                (pos for pos, seg in enumerate(output_segments) if getattr(seg, "index", -1) == prev_idx),
+                None,
+            )
+        if timeline_pos is not None:
+            final_frames.timeline[timeline_pos] = prev_chunk
+        for stage in (first_frames, face_pre_frames):
+            frames = stage.completed.get(prev_idx)
+            if frames is None:
+                continue
+            if int(frames.shape[0]) > prev_export_trim:
+                frames, _ = trim_export_tail(frames, None, prev_export_trim, fps=fps)
+            stage.completed[prev_idx] = frames
+            if run_pos is not None and run_pos < len(stage.selected):
+                stage.selected[run_pos] = frames
+            if timeline_pos is not None and timeline_pos < len(stage.timeline):
+                stage.timeline[timeline_pos] = frames
+
+        # Persist the same A/V lengths for later partial runs. When only video
+        # was hydrated, leave a previously saved audio sidecar in place.
+        if prev_seg is not None:
+            prev_handoff = dict(completed_av_handoff.get(prev_idx) or {})
+            prev_handoff["export_frames"] = int(prev_chunk.shape[0])
+            prev_handoff["phase_align_trim"] = int(prev_export_trim)
+            completed_av_handoff[prev_idx] = prev_handoff
+            if not rolling:
+                save_segment_cache(
+                    node_id,
+                    prev_seg,
+                    plan,
+                    prev_chunk,
+                    av_latent=completed_av_latents.get(prev_idx),
+                    handoff=prev_handoff,
+                    audio=completed_audios.get(prev_idx),
+                    replace_audio=False,
+                )
+            elif prev_idx not in rolling_run.pending:
+                # No deferred output flush will commit this cut metadata.
+                update_rolling_handoff(node_id, prev_seg, plan, prev_handoff,
+                                       completed_audios.get(prev_idx))
+            # Rewrite incremental mp4 so mid-run files match trimmed length.
+            previous_hold = (disk_run.entries.get(prev_idx, {}).get("hold", hold_after_first)
+                             if disk_run else hold_after_first)
+            if previous_hold:
+                pre_path = maybe_export_segment_mp4(
+                    mp4_run_dir,
+                    plan,
+                    prev_seg,
+                    prev_chunk,
+                    completed_audios.get(prev_idx),
+                    suffix="pre",
+                )
+                mp4_paths = [pre_path] if pre_path else []
+            else:
+                mp4_paths = maybe_export_segment_mp4s(
+                    mp4_run_dir,
+                    plan,
+                    prev_seg,
+                    prev_chunk,
+                    completed_audios.get(prev_idx),
+                    pre_frames=first_frames.completed.get(prev_idx),
+                    pre_face_frames=(
+                        face_pre_frames.completed.get(prev_idx)
+                        if export_pre_face_refine
+                        else None
+                    ),
+                )
+            if disk_run:
+                disk_run.trim_previous(prev_seg, int(prev_chunk.shape[0]))
+            extra_passes = list(completed_refine_passes.get(prev_idx) or [])
+            rewritten_extra: list[tuple[str, torch.Tensor]] = []
+            for suffix, frames in extra_passes:
+                clipped = frames
+                if int(clipped.shape[0]) > prev_export_trim:
+                    clipped, _ = trim_export_tail(
+                        clipped, None, prev_export_trim, fps=fps
+                    )
+                rewritten_extra.append((suffix, clipped))
+                extra_path = maybe_export_segment_mp4(
+                    mp4_run_dir,
+                    plan,
+                    prev_seg,
+                    clipped,
+                    completed_audios.get(prev_idx),
+                    suffix=suffix,
+                )
+                if extra_path:
+                    mp4_paths.append(extra_path)
+            if rewritten_extra:
+                completed_refine_passes[prev_idx] = rewritten_extra
+                last_alias = copy_segment_mp4_suffix(
+                    mp4_run_dir,
+                    plan,
+                    prev_seg,
+                    dest_suffix=f"p{len(rewritten_extra) + 1}",
+                )
+                if last_alias:
+                    mp4_paths.append(last_alias)
+            for mp4_path in mp4_paths:
+                reports.append(
+                    f"Segment {prev_idx + 1}: {mp4_export_kind(mp4_path)} "
+                    f"updated after continuity trim → {mp4_path}"
+                )
+        log.info(
+            "Director continuity: trimmed %df from seg #%d export (phase-align pin gap)",
+            prev_export_trim,
+            prev_idx + 1,
+        )
+        return int(prev_export_trim)
 
     def _run_one_segment(
         seg, *, progress_index: int
@@ -723,13 +879,15 @@ def _execute_director_plan_core(
         from .face_refine.pack import face_refine_enabled as _face_refine_on
 
         run_face_refine = _face_refine_on(plan)
+        if draft and not draft.capturing:
+            draft.check_segment(seg.index)
         pre_cache = (
-            load_first_pass_cache(node_id, seg, plan, include_frames=not rolling, raise_on_error=strict_refine)
+            load_first_pass_cache(first_pass_key, seg, plan, include_frames=not rolling, raise_on_error=strict_refine)
             if strict_refine or (confirm_first and will_refine) or run_face_refine
             else None
         )
         if strict_refine and pre_cache is None:
-            problem = first_pass_cache_problem(node_id, seg, plan)
+            problem = first_pass_cache_problem(first_pass_key, seg, plan)
             raise ValueError(f"仅二采已停止：第 {ui_idx + 1} 段：{problem or '一采缓存无法读取或运行期间已变化'}；未重跑一采。")
         skip_first_sample = pre_cache is not None
         hold_after_first = confirm_first and will_refine and not skip_first_sample
@@ -800,7 +958,7 @@ def _execute_director_plan_core(
                 if prev_idx in passthrough_indices:
                     raise ValueError(f"第 {seg.index + 1} 段左接点：第 {prev_idx + 1} 段为透传，缺少生成缓存；请断开连接线或先生成该段。")
                 if prev_idx in resampled_this_run:
-                    prev_tail = completed_outputs.get(prev_idx)
+                    prev_tail = final_frames.completed.get(prev_idx)
                     prev_av = completed_av_latents.get(prev_idx)
                     prev_first_pass_av = completed_first_pass_av.get(prev_idx)
                     prev_low_carry = completed_low_carry.get(prev_idx)
@@ -995,193 +1153,9 @@ def _execute_director_plan_core(
                     context_end_frame=prev_end_frame,
                     audio_context_length=DEFAULT_AUDIO_CONTEXT_FRAMES,
                 )
-            # Phase-align can pin a few frames before the previous export end.
-            # Drop that orphaned tail so concat does not replay it at the seam.
-            trimmed_prev_export = 0
-            if prev_export_trim > 0 and prev_idx not in run_indices:
-                reports.append(f"Segment {prev_idx + 1}: 未选段保留已有视频长度，不重写其裁剪记录；请检查替换接点。")
-                prev_export_trim = 0
-            if prev_export_trim > 0:
-                fps = float(plan.frame_rate or 24)
-                prev_chunk = completed_outputs.get(prev_idx)
-                if prev_chunk is None and prev_idx >= 0:
-                    # Last-resort hydrate (export_mode=segments skipped the prev loop).
-                    prev_seg_lazy = next(
-                        (s for s in all_segments if s.index == prev_idx), None
-                    )
-                    if prev_seg_lazy is not None:
-                        prev_chunk = load_segment_cache(
-                            node_id, prev_seg_lazy, plan, allow_stale=True
-                        )
-                        if prev_chunk is not None:
-                            completed_outputs[prev_idx] = prev_chunk
-                            if prev_idx not in completed_audios:
-                                lazy_aud = load_segment_audio(
-                                    node_id, prev_seg_lazy, plan, allow_stale=True
-                                )
-                                if lazy_aud is not None:
-                                    completed_audios[prev_idx] = lazy_aud
-                if prev_chunk is not None:
-                    prev_chunk, prev_audio_trim = trim_export_tail(
-                        prev_chunk,
-                        completed_audios.get(prev_idx),
-                        prev_export_trim,
-                        fps=fps,
-                    )
-                    completed_outputs[prev_idx] = prev_chunk
-                    segment_export_lengths[prev_idx] = int(prev_chunk.shape[0])
-                    if prev_audio_trim is not None:
-                        completed_audios[prev_idx] = prev_audio_trim
-                    # Lists may already hold the untrimmed tensor/audio from when
-                    # the previous segment finished — patch by timeline index.
-                    run_pos = progress_pos.get(prev_idx)
-                    if run_pos is not None:
-                        if run_pos < len(segment_outputs):
-                            segment_outputs[run_pos] = prev_chunk
-                        if (
-                            prev_audio_trim is not None
-                            and run_pos < len(segment_audios)
-                        ):
-                            segment_audios[run_pos] = prev_audio_trim
-                    # output_chunks is dense (skipped slots omitted) — match by seg.index.
-                    if plan.export_mode == "all":
-                        for oi, oseg in enumerate(output_segments):
-                            if getattr(oseg, "index", -1) == prev_idx:
-                                output_chunks[oi] = prev_chunk
-                                break
-                    prev_pre = completed_pre_refine.get(prev_idx)
-                    if prev_pre is not None:
-                        if int(prev_pre.shape[0]) > prev_export_trim:
-                            prev_pre, _ = trim_export_tail(
-                                prev_pre, None, prev_export_trim, fps=fps
-                            )
-                        completed_pre_refine[prev_idx] = prev_pre
-                        if run_pos is not None and run_pos < len(segment_pre_refine):
-                            segment_pre_refine[run_pos] = prev_pre
-                        if plan.export_mode == "all":
-                            for oi, oseg in enumerate(output_segments):
-                                if getattr(oseg, "index", -1) == prev_idx:
-                                    if oi < len(output_pre_chunks):
-                                        output_pre_chunks[oi] = prev_pre
-                                    break
-                    prev_face = completed_pre_face.get(prev_idx)
-                    if prev_face is not None:
-                        if int(prev_face.shape[0]) > prev_export_trim:
-                            prev_face, _ = trim_export_tail(
-                                prev_face, None, prev_export_trim, fps=fps
-                            )
-                        completed_pre_face[prev_idx] = prev_face
-                        if run_pos is not None and run_pos < len(segment_pre_face):
-                            segment_pre_face[run_pos] = prev_face
-                        if plan.export_mode == "all":
-                            for oi, oseg in enumerate(output_segments):
-                                if getattr(oseg, "index", -1) == prev_idx:
-                                    if oi < len(output_pre_face_chunks):
-                                        output_pre_face_chunks[oi] = prev_face
-                                    break
-                    # Persist trimmed export so partial re-runs reload the same A/V lengths.
-                    # replace_audio=False: do not unlink audio.pt when only video was hydrated.
-                    prev_seg = next(
-                        (s for s in all_segments if s.index == prev_idx), None
-                    )
-                    if prev_seg is not None:
-                        prev_handoff = dict(completed_av_handoff.get(prev_idx) or {})
-                        prev_handoff["export_frames"] = int(prev_chunk.shape[0])
-                        prev_handoff["phase_align_trim"] = int(prev_export_trim)
-                        completed_av_handoff[prev_idx] = prev_handoff
-                        if not rolling:
-                            save_segment_cache(
-                                node_id,
-                                prev_seg,
-                                plan,
-                                prev_chunk,
-                                av_latent=completed_av_latents.get(prev_idx),
-                                handoff=prev_handoff,
-                                audio=completed_audios.get(prev_idx),
-                                replace_audio=False,
-                            )
-                        elif prev_idx not in rolling_run.pending:
-                            # A cached, unselected predecessor has no deferred
-                            # output flush; commit its cut metadata now.
-                            update_rolling_handoff(node_id, prev_seg, plan, prev_handoff,
-                                                   completed_audios.get(prev_idx))
-                        # Rewrite incremental mp4 so mid-run files match trimmed length.
-                        previous_hold = (disk_run.entries.get(prev_idx, {}).get("hold", hold_after_first)
-                                         if disk_run else hold_after_first)
-                        if previous_hold:
-                            pre_path = maybe_export_segment_mp4(
-                                mp4_run_dir,
-                                plan,
-                                prev_seg,
-                                prev_chunk,
-                                completed_audios.get(prev_idx),
-                                suffix="pre",
-                            )
-                            mp4_paths = [pre_path] if pre_path else []
-                        else:
-                            mp4_paths = maybe_export_segment_mp4s(
-                                mp4_run_dir,
-                                plan,
-                                prev_seg,
-                                prev_chunk,
-                                completed_audios.get(prev_idx),
-                                pre_frames=completed_pre_refine.get(prev_idx),
-                                pre_face_frames=(
-                                    completed_pre_face.get(prev_idx)
-                                    if export_pre_face_refine
-                                    else None
-                                ),
-                            )
-                        if disk_run:
-                            disk_run.trim_previous(prev_seg, int(prev_chunk.shape[0]))
-                        extra_passes = list(completed_refine_passes.get(prev_idx) or [])
-                        rewritten_extra: list[tuple[str, torch.Tensor]] = []
-                        for suffix, frames in extra_passes:
-                            clipped = frames
-                            if int(clipped.shape[0]) > prev_export_trim:
-                                clipped, _ = trim_export_tail(
-                                    clipped, None, prev_export_trim, fps=fps
-                                )
-                            rewritten_extra.append((suffix, clipped))
-                            extra_path = maybe_export_segment_mp4(
-                                mp4_run_dir,
-                                plan,
-                                prev_seg,
-                                clipped,
-                                completed_audios.get(prev_idx),
-                                suffix=suffix,
-                            )
-                            if extra_path:
-                                mp4_paths.append(extra_path)
-                        if rewritten_extra:
-                            completed_refine_passes[prev_idx] = rewritten_extra
-                            last_alias = copy_segment_mp4_suffix(
-                                mp4_run_dir,
-                                plan,
-                                prev_seg,
-                                dest_suffix=f"p{len(rewritten_extra) + 1}",
-                            )
-                            if last_alias:
-                                mp4_paths.append(last_alias)
-                        for mp4_path in mp4_paths:
-                            reports.append(
-                                f"Segment {prev_idx + 1}: {mp4_export_kind(mp4_path)} "
-                                f"updated after continuity trim → {mp4_path}"
-                            )
-                    trimmed_prev_export = int(prev_export_trim)
-                    log.info(
-                        "Director continuity: trimmed %df from seg #%d export "
-                        "(phase-align pin gap)",
-                        prev_export_trim,
-                        prev_idx + 1,
-                    )
-                else:
-                    log.warning(
-                        "Director continuity: phase-align wanted to trim %df from "
-                        "seg #%d but prev export was unavailable — seam may echo.",
-                        prev_export_trim,
-                        prev_idx + 1,
-                    )
+            trimmed_prev_export = _trim_previous_export(
+                prev_idx, prev_export_trim, hold_after_first=hold_after_first,
+            )
             handoff_label = "guide+redraw" if is_continue_mode(plan) else "guide"
             task_hint = f"{task_hint} + {handoff_label} {trim_frames}f"
             pin_note = describe_pin_window(prev_av, trim_frames, end_frame=prev_end_frame)
@@ -1593,9 +1567,9 @@ def _execute_director_plan_core(
         owned_export_ids = set()
         _mem("opening_grade_before", seg.timeline_index + 1, {"decoded": decoded, "pre_export": pre_export, "exports": (chunk, pre_chunk)})
         if trim_frames > 0 and prev_idx >= 0 and is_continuity_active(plan, seg):
-            prev_export = completed_outputs.get(prev_idx)
+            prev_export = final_frames.completed.get(prev_idx)
             if low_memory and hold_after_first:
-                first_tail = completed_pre_refine.get(prev_idx)
+                first_tail = first_frames.completed.get(prev_idx)
                 if first_tail is not None:
                     prev_export = first_tail
             if prev_export is not None and int(prev_export.shape[0]) >= 1:
@@ -1610,7 +1584,7 @@ def _execute_director_plan_core(
                     # 一采 must grade against the previous 一采 tail. Using the
                     # refined export here pulls 864 openings toward a 1376
                     # second-pass look and makes the first-pass join pop.
-                    prev_pre = completed_pre_refine.get(prev_idx)
+                    prev_pre = first_frames.completed.get(prev_idx)
                     if prev_pre is None or int(prev_pre.shape[0]) < 1:
                         prev_pre = prev_export
                     ungraded_id = id(pre_chunk)
@@ -1709,15 +1683,14 @@ def _execute_director_plan_core(
         if low_memory and continuity_active and prev_idx in resampled_this_run:
             # Run the original whole-concat seam treatment on this adjacent
             # pair before either clip is released. Never build a full timeline.
-            stages = [(completed_outputs, segment_outputs, chunk),
-                      (completed_pre_refine, segment_pre_refine, pre_chunk),
-                      (completed_pre_face, segment_pre_face, pre_face_chunk)]
+            seam_stages = tuple(zip(frame_stages, (chunk, pre_chunk, pre_face_chunk)))
             writable_pairs = owned_export_seam_pairs(
-                [(completed.get(prev_idx), current) for completed, _, current in stages],
+                [(stage.completed.get(prev_idx), current) for stage, current in seam_stages],
                 owned_export_ids)
             pairs, corrected = {}, []
-            for completed, output_list, current_frames in stages:
-                previous_frames = completed.get(prev_idx)
+            position = progress_pos.get(prev_idx)
+            for stage, current_frames in seam_stages:
+                previous_frames = stage.completed.get(prev_idx)
                 if previous_frames is None:
                     corrected.append(current_frames)
                     continue
@@ -1728,14 +1701,13 @@ def _execute_director_plan_core(
                     else:
                         pairs[key] = prepare_export_seam(previous_frames, current_frames)
                 previous_fixed, current_fixed = pairs[key]
-                completed[prev_idx] = previous_fixed
-                position = progress_pos.get(prev_idx)
+                stage.completed[prev_idx] = previous_fixed
                 if position is not None:
-                    output_list[position] = previous_fixed
+                    stage.selected[position] = previous_fixed
                 corrected.append(current_fixed)
             chunk, pre_chunk, pre_face_chunk = corrected
             previous_seg = all_segments[prev_idx]
-            previous_frames = completed_outputs[prev_idx]
+            previous_frames = final_frames.completed[prev_idx]
             if not rolling:
                 save_segment_cache(node_id, previous_seg, plan, previous_frames,
                     av_latent=completed_av_latents.get(prev_idx), handoff=completed_av_handoff.get(prev_idx),
@@ -1745,14 +1717,14 @@ def _execute_director_plan_core(
                                              completed_audios.get(prev_idx), suffix="pre")
                 else:
                     maybe_export_segment_mp4s(mp4_run_dir, plan, previous_seg, previous_frames,
-                        completed_audios.get(prev_idx), pre_frames=completed_pre_refine.get(prev_idx),
-                        pre_face_frames=completed_pre_face.get(prev_idx) if export_pre_face_refine else None)
+                        completed_audios.get(prev_idx), pre_frames=first_frames.completed.get(prev_idx),
+                        pre_face_frames=face_pre_frames.completed.get(prev_idx) if export_pre_face_refine else None)
                     previous_passes = disk_run.entries[prev_idx].get("refine_passes", 1)
                     if previous_passes > 1:
                         copy_segment_mp4_suffix(mp4_run_dir, plan, previous_seg,
                                                 dest_suffix=f"p{previous_passes}")
             # Pair-processing temporaries must not retain old full-frame storage.
-            del stages, pairs, corrected, previous_frames, previous_fixed, current_fixed, current_frames
+            del seam_stages, pairs, corrected, previous_frames, previous_fixed, current_fixed, current_frames
         _mem("seam_after", seg.timeline_index + 1, {"exports": (chunk, pre_chunk, pre_face_chunk)})
         handoff = {
             "trim_frames": int(trim_frames),
@@ -1785,14 +1757,14 @@ def _execute_director_plan_core(
             )
         _mem("segment_cache_after", seg.timeline_index + 1, {"exports": (chunk, pre_chunk, pre_face_chunk), "samples": samples, "audio": audio_dict})
         _mem("boundary_cache_before", seg.timeline_index + 1, {"exports": (chunk, pre_chunk, pre_face_chunk), "audio": audio_dict})
-        if write_cache:
+        if write_cache and (not draft or draft.capturing):
             junctions.save_boundary(node_id, seg, plan, pre_chunk,
                                    audio_dict if execution_mode == "first_pass" else None, first_pass=True)
         _mem("boundary_cache_after", seg.timeline_index + 1, {"exports": (chunk, pre_chunk, pre_face_chunk), "audio": audio_dict})
         cache_s = time.perf_counter() - t_cache
-        completed_outputs[seg.index] = chunk
-        completed_pre_refine[seg.index] = pre_chunk
-        completed_pre_face[seg.index] = pre_face_chunk
+        final_frames.completed[seg.index] = chunk
+        first_frames.completed[seg.index] = pre_chunk
+        face_pre_frames.completed[seg.index] = pre_face_chunk
         completed_refine_passes[seg.index] = pass_clips
         segment_export_lengths[seg.index] = int(chunk.shape[0])
 
@@ -1884,22 +1856,14 @@ def _execute_director_plan_core(
             # segment is the clip the IMAGE outputs carry: this loop also walks
             # unselected slots after it (「选择运行」), which must not poster it.
             last_run_idx = max(run_indices) if run_indices else -1
-            for stale in tuple(completed_outputs):
+            for stale in tuple(final_frames.completed):
                 if int(stale) < int(seg.index) - 1 and int(stale) != last_run_idx:
                     _release_segment_pixels(
-                        stale,
-                        completed_outputs=completed_outputs,
-                        completed_pre_refine=completed_pre_refine,
-                        completed_refine_passes=completed_refine_passes,
-                        segment_outputs=segment_outputs,
-                        segment_pre_refine=segment_pre_refine,
-                        progress_pos=progress_pos,
-                        completed_pre_face=completed_pre_face,
-                        segment_pre_face=segment_pre_face,
-                        tiny=low_memory,
+                        stale, frame_stages, completed_refine_passes,
+                        progress_pos.get(stale), tiny=low_memory,
                     )
         if seg.index in run_indices:
-            if clear_vram_between_segments and segment_outputs:
+            if clear_vram_between_segments and final_frames.selected:
                 cleanup_segment_vram(enabled=True)
             _mem("segment_start", seg.timeline_index + 1)
             try:
@@ -1917,9 +1881,9 @@ def _execute_director_plan_core(
                         _flush_rolling(pending)
                 if seg.index + 1 not in run_indices:
                     _flush_rolling(seg.index)
-            segment_outputs.append(chunk)
-            segment_pre_refine.append(pre_chunk)
-            segment_pre_face.append(pre_face_chunk)
+            final_frames.selected.append(chunk)
+            first_frames.selected.append(pre_chunk)
+            face_pre_frames.selected.append(pre_face_chunk)
             segment_audios.append({} if low_memory else (audio_dict or {}))
             segment_export_lengths[seg.index] = int(chunk.shape[0])
             resampled_this_run.add(seg.index)
@@ -1927,16 +1891,8 @@ def _execute_director_plan_core(
             if export_segments_mode and seg.index > 0:
                 # Next pin + phase-trim already happened inside _run_one_segment.
                 _release_segment_pixels(
-                    seg.index - 1,
-                    completed_outputs=completed_outputs,
-                    completed_pre_refine=completed_pre_refine,
-                    completed_refine_passes=completed_refine_passes,
-                    segment_outputs=segment_outputs,
-                    segment_pre_refine=segment_pre_refine,
-                    progress_pos=progress_pos,
-                    completed_pre_face=completed_pre_face,
-                    segment_pre_face=segment_pre_face,
-                    tiny=low_memory,
+                    seg.index - 1, frame_stages, completed_refine_passes,
+                    progress_pos.get(seg.index - 1), tiny=low_memory,
                 )
             if low_memory:
                 # A model clone carrying per-segment LoRAs must not live for the
@@ -1953,9 +1909,9 @@ def _execute_director_plan_core(
                 del chunk, pre_chunk, pre_face_chunk, audio_dict
                 _mem("release_after", seg.timeline_index + 1)
             elif plan.export_mode == "all":
-                output_chunks.append(chunk)
-                output_pre_chunks.append(pre_chunk)
-                output_pre_face_chunks.append(pre_face_chunk)
+                final_frames.timeline.append(chunk)
+                first_frames.timeline.append(pre_chunk)
+                face_pre_frames.timeline.append(pre_face_chunk)
                 output_segments.append(seg)
             _mem("segment_end", seg.timeline_index + 1)
             continue
@@ -1972,7 +1928,7 @@ def _execute_director_plan_core(
             used_stale = cached is not None
         if cached is not None:
             cached = cached.float()
-            completed_outputs[seg.index] = cached
+            final_frames.completed[seg.index] = cached
             # images_pre_refine fill prefers the first-pass render (.pre.pt) so
             #「选择运行」re-roll previews merge all-first-pass frames instead of
             # mixing fresh 一采 with cached 二采. Falls back to the final render
@@ -1980,10 +1936,10 @@ def _execute_director_plan_core(
             pre_fill = load_first_pass_frames_stale(
                 node_id, seg, plan, match_len=int(cached.shape[0])
             )
-            completed_pre_refine[seg.index] = (
+            first_frames.completed[seg.index] = (
                 pre_fill if pre_fill is not None else cached
             )
-            completed_pre_face[seg.index] = cached
+            face_pre_frames.completed[seg.index] = cached
             cached_audio = load_segment_audio(
                 node_id, seg, plan, allow_stale=used_stale
             )
@@ -2016,9 +1972,9 @@ def _execute_director_plan_core(
                 f"Segment {seg.index + 1}/{len(all_segments)}: loaded from cache "
                 f"({cached.shape[0]} frames{audio_note}{stale_note})"
             )
-            output_chunks.append(cached)
-            output_pre_chunks.append(completed_pre_refine[seg.index])
-            output_pre_face_chunks.append(cached)
+            final_frames.timeline.append(cached)
+            first_frames.timeline.append(first_frames.completed[seg.index])
+            face_pre_frames.timeline.append(cached)
             output_segments.append(seg)
             continue
 
@@ -2032,17 +1988,17 @@ def _execute_director_plan_core(
                 "(outside run selection; omitted from merge)"
             )
             continue
-        completed_outputs[seg.index] = fill
-        completed_pre_refine[seg.index] = fill
-        completed_pre_face[seg.index] = fill
+        final_frames.completed[seg.index] = fill
+        first_frames.completed[seg.index] = fill
+        face_pre_frames.completed[seg.index] = fill
         passthrough_indices.append(seg.index)
         reports.append(
             f"Segment {seg.index + 1}/{len(all_segments)}: source passthrough "
             f"({fill.shape[0]} frames, not sampled — outside run selection)"
         )
-        output_chunks.append(fill)
-        output_pre_chunks.append(fill)
-        output_pre_face_chunks.append(fill)
+        final_frames.timeline.append(fill)
+        first_frames.timeline.append(fill)
+        face_pre_frames.timeline.append(fill)
         output_segments.append(seg)
 
     if passthrough_indices:
@@ -2058,7 +2014,7 @@ def _execute_director_plan_core(
             "(勾选重跑或先全跑可补上)."
         )
 
-    if not output_chunks and not segment_outputs:
+    if not final_frames.timeline and not final_frames.selected:
         raise ValueError("Director plan produced no segments.")
 
     # No further inference in this director invocation. Do this before the
@@ -2074,175 +2030,57 @@ def _execute_director_plan_core(
     if disk_run or rolling_run:
         # Continuity/phase trimming has finished. All media is durable now;
         # release the final working set before invoking the disk-only merger.
-        for index in tuple(completed_outputs):
-            _release_segment_pixels(index, completed_outputs=completed_outputs,
-                completed_pre_refine=completed_pre_refine, completed_refine_passes=completed_refine_passes,
-                segment_outputs=segment_outputs, segment_pre_refine=segment_pre_refine, progress_pos=progress_pos,
-                completed_pre_face=completed_pre_face, segment_pre_face=segment_pre_face, tiny=True)
-        for working_set in (completed_av_latents, completed_first_pass_av, completed_low_carry,
-                            completed_audios, completed_av_handoff):
-            working_set.clear()
+        for index in tuple(final_frames.completed):
+            _release_segment_pixels(
+                index, frame_stages, completed_refine_passes,
+                progress_pos.get(index), tiny=True,
+            )
+        completed_audios.clear()
         segment_audios.clear()
         gc.collect()
-        _mem("merge_before")
-        reports.extend((rolling_run or disk_run).finish())
-        _mem("merge_after")
-        report_director_finish(progress_node_id, seg_total)
-        shift_cache.clear()
-        poster = torch.full((1, 2, 2, 3), 0.5)
-        counts = ([row[rolling_store.stage]["frames"] for row in rolling_run.full_export["segments"]]
-                  if rolling_run and rolling_run.full_export else [segment_export_lengths[i] for i in run_list])
-        return (poster, segment_outputs, [], "\n".join(reports),
-                counts, poster, segment_pre_refine,
-                held_for_confirmation, None, [])
 
-    _mem("merge_before")
-    export_chunks = output_chunks if output_chunks else segment_outputs
-    export_pre_chunks = output_pre_chunks if output_pre_chunks else segment_pre_refine
-    export_pre_face_chunks = (
-        output_pre_face_chunks if output_pre_face_chunks else segment_pre_face
-    )
-    export_segments = (
-        output_segments
-        if output_chunks
-        else [all_segments[i] for i in sorted(run_indices)]
-    )
-    # Prefer completed_outputs: motion-context may have trimmed a prev export
-    # tail (phase-align pin gap) after that chunk was already appended here.
-    for i, seg in enumerate(export_segments):
-        patched = completed_outputs.get(seg.index)
-        if patched is not None:
-            export_chunks[i] = patched
-        patched_pre = completed_pre_refine.get(seg.index)
-        if patched_pre is not None and i < len(export_pre_chunks):
-            export_pre_chunks[i] = patched_pre
-        patched_face = completed_pre_face.get(seg.index)
-        if patched_face is not None and i < len(export_pre_face_chunks):
-            export_pre_face_chunks[i] = patched_face
-    # Aligned to export_chunks only (skipped slots are already omitted).
-    export_audios: list[dict[str, Any]] = []
-    missing_audio: list[int] = []
-    for seg in export_segments:
-        aud = completed_audios.get(seg.index)
-        if isinstance(aud, dict) and aud.get("waveform") is not None:
-            export_audios.append(aud)
-        else:
-            export_audios.append({})
-            missing_audio.append(seg.index + 1)
-    if missing_audio and plan.export_mode == "all":
-        reports.append(
-            "Audio cache missing for segment(s) "
-            f"{missing_audio} — those slots are silent in the merge. "
-            "Re-run them once (or run all) to refresh audio cache."
-        )
-    export_frame_counts = [int(c.shape[0]) for c in export_chunks]
-    # segment_outputs path (分段导出 / image batch): keep run-order audios.
-    if plan.export_mode == "all" and output_chunks:
-        segment_audios = export_audios
-    else:
-        segment_audios = [
-            completed_audios.get(idx) or (segment_audios[pos] if pos < len(segment_audios) else {})
-            for pos, idx in enumerate(run_list)
-        ]
-        export_frame_counts = [
-            int(
-                segment_export_lengths.get(idx)
-                or (segment_outputs[pos].shape[0] if pos < len(segment_outputs) else 0)
-            )
-            for pos, idx in enumerate(run_list)
-        ]
-    if export_segments_mode:
-        # Never assemble the full timeline in RAM. Layout uses the segment list
-        # (older slots are 1-frame posters after release).
-        fallback = torch.full((1, 1, 1, 3), 0.5)
-        combined = segment_outputs[-1] if segment_outputs else fallback
-        pre_combined = (
-            segment_pre_refine[-1]
-            if segment_pre_refine
-            else combined
-        )
-        if export_pre_face_refine:
-            pre_face_combined = (
-                segment_pre_face[-1]
-                if segment_pre_face
-                else combined
-            )
-        else:
-            pre_face_combined = None
-            segment_pre_face = []
-        reports.append(
-            "Export mode: segments — released prior-segment pixels after mp4 "
-            "and continuity pin (no full-timeline concat)."
-        )
-    else:
-        def merge_output(chunks, label):
-            _mem("merge_output_before", current={"sources": chunks}, output_stage=label)
-            result = concat_continuous_chunks(chunks, export_segments, plan,
-                                             observe=_mem, output_stage=label)
-            merged_outputs[label] = result
-            _mem("merge_output_after", output_stage=label)
-            return result
+        def complete_file_run():
+            if draft:
+                draft.finish(plan, rolling_run)
+            report_director_finish(progress_node_id, seg_total)
+            shift_cache.clear()
 
-        combined = merge_output(export_chunks, "final")
-        pre_source = export_pre_chunks if export_pre_chunks else segment_pre_refine
-        if not pre_source:
-            pre_source = list(segment_outputs)
-        same_as_final = (
-            len(pre_source) == len(export_chunks)
-            and all(a is b for a, b in zip(pre_source, export_chunks))
+        return finish_file_delivery(
+            rolling_run or disk_run,
+            is_rolling=rolling_run is not None,
+            run_indices=run_list,
+            frame_counts=segment_export_lengths,
+            final=final_frames.selected,
+            first=first_frames.selected,
+            held_for_confirmation=held_for_confirmation,
+            reports=reports,
+            observe=_mem,
+            on_complete=complete_file_run,
         )
-        pre_combined = (
-            combined
-            if same_as_final
-            else merge_output(pre_source, "first")
-        )
-        if export_pre_face_refine:
-            face_source = export_pre_face_chunks if export_pre_face_chunks else segment_pre_face
-            if not face_source:
-                face_source = list(export_chunks)
-            same_as_face = (
-                len(face_source) == len(export_chunks)
-                and all(a is b for a, b in zip(face_source, export_chunks))
-            )
-            pre_face_combined = (
-                combined
-                if same_as_face
-                else merge_output(face_source, "face_pre")
-            )
-        else:
-            pre_face_combined = None
-            segment_pre_face = []
-    if not export_segments_mode:
-        # Cache writes and continuity are complete. Return segment views into
-        # the merged outputs rather than keeping a second full movie alive.
-        from .export_handoff import merged_segment_views
-        segment_outputs = merged_segment_views(export_chunks, combined, segment_outputs)
-        segment_pre_refine = merged_segment_views(pre_source, pre_combined, segment_pre_refine)
-        if export_pre_face_refine:
-            segment_pre_face = merged_segment_views(face_source, pre_face_combined, segment_pre_face)
-        for collection in (completed_outputs, completed_pre_refine, completed_pre_face,
-                           completed_refine_passes, output_chunks, output_pre_chunks,
-                           output_pre_face_chunks):
-            collection.clear()
-        # Other local source lists disappear when this executor returns.
-        _mem("export_frame_handoff_after")
-    _mem("merge_after", current={"outputs": (combined, pre_combined, pre_face_combined)})
+
+    result = finish_image_delivery(
+        plan,
+        final=final_frames,
+        first=first_frames,
+        face_pre=face_pre_frames,
+        timeline_segments=output_segments,
+        run_indices=run_list,
+        frame_counts=segment_export_lengths,
+        completed_audio=completed_audios,
+        selected_audio=segment_audios,
+        export_segments_mode=export_segments_mode,
+        export_pre_face_refine=export_pre_face_refine,
+        held_for_confirmation=held_for_confirmation,
+        reports=reports,
+        merged_outputs=merged_outputs,
+        concat=concat_continuous_chunks,
+        observe=_mem,
+    )
     shift_cache.clear()
     if clear_vram_between_segments:
         cleanup_segment_vram(enabled=True, unload_models=False)
     report_director_finish(progress_node_id, seg_total)
-    return (
-        combined,
-        segment_outputs,
-        segment_audios,
-        "\n".join(reports),
-        export_frame_counts,
-        pre_combined,
-        segment_pre_refine,
-        held_for_confirmation,
-        pre_face_combined,
-        segment_pre_face,
-    )
+    return result
 
 
 def execute_director_plan_core(plan, **kwargs):
@@ -2254,6 +2092,12 @@ def execute_director_plan_core(plan, **kwargs):
     try:
         return _execute_director_plan_core(plan, **kwargs)
     except BaseException:
+        draft = getattr(plan, "_active_draft_run", None)
+        if draft is not None:
+            try:
+                draft.fail()
+            except OSError:
+                log.warning("Unable to record interrupted first-pass candidate.", exc_info=True)
         diagnostics = getattr(plan, "_active_memory_diagnostics", None)
         if diagnostics is not None:
             diagnostics.record("execution_failed")
@@ -2270,3 +2114,5 @@ def execute_director_plan_core(plan, **kwargs):
             del plan._active_memory_diagnostics
         if hasattr(plan, "_active_rolling_run"):
             del plan._active_rolling_run
+        if hasattr(plan, "_active_draft_run"):
+            del plan._active_draft_run

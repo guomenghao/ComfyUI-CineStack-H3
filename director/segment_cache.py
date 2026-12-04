@@ -1276,8 +1276,8 @@ def load_first_pass_cache(
     """Load first-pass cache only on exact fingerprint match. Never stale."""
     if not node_id:
         return None
-    root = _cache_root(node_id)
-    if root is None:
+    root = _cache_dir_or_none(node_id)
+    if root is None or not root.is_dir():
         return None
     from .junctions import constraint_problem
     problem = constraint_problem(node_id, seg, plan)

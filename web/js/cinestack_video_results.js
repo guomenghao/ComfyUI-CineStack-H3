@@ -21,7 +21,7 @@ export function ensureVideoOutputs(node) {
     }
 }
 
-function videoUrl(row) {
+export function videoUrl(row) {
     // Accept only a Comfy output locator, never a URL supplied by a saved workflow.
     if (row.type !== "output" || typeof row.filename !== "string" || /[\\/]/.test(row.filename)
         || !row.filename.endsWith(".mp4") || typeof row.subfolder !== "string"

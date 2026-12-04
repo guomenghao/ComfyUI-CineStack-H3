@@ -46,6 +46,8 @@ try {
         const result = await page.evaluate(async (base) => {
             const uploads = {};
             const directAttempts = [];
+            const videoProgress = [];
+            const videoProgressAtDecode = [];
             const nativeAvailable = typeof crypto.randomUUID === 'function';
             let nativeCalls = 0;
             if (nativeAvailable) {
@@ -53,7 +55,7 @@ try {
                 crypto.randomUUID = () => { nativeCalls++; return randomUUID(); };
             }
             const { api } = await import('/scripts/api.js');
-            api.fetchApi = async (url, { body }) => {
+            api.fetchApi = async (url, { body, method }) => {
                 if (url === '/upload/image') {
                     directAttempts.push(body.get('image').name);
                     return new Response('File too large', { status: 413 });
@@ -63,16 +65,30 @@ try {
                     return Response.json({ timeline: { imported: filename } });
                 }
                 const filename = body.get('filename');
+                const chunk = body.get('chunk');
                 const part = {
-                    url, id: body.get('upload_id'), bytes: body.get('chunk').size,
+                    url, method, id: body.get('upload_id'), bytes: chunk.size, partName: chunk.name,
                     index: Number(body.get('chunk_index')), total: Number(body.get('total_chunks')),
                 };
                 (uploads[filename] ??= []).push(part);
-                if (part.index + 1 < part.total) return Response.json({});
+                const last = part.index + 1 === part.total;
                 if (url === '/cinestack/h3/prepare_reference_audio_chunk') {
-                    return Response.json({ relPath: 'reference/prepared.wav' });
+                    return Response.json(last ? { relPath: 'reference/prepared.wav' } : {});
                 }
-                if (url === '/cinestack/h3/upload_chunk') return Response.json({ name: filename });
+                if (url === '/cinestack/h3/upload_chunk') {
+                    const locator = filename === 'timeline.mp4'
+                        ? { name: 'timeline_2.mp4', subfolder: 'loaded', type: 'input' }
+                        : { name: filename };
+                    const response = Response.json(last ? locator : {});
+                    if (filename === 'timeline.mp4') {
+                        const json = response.json.bind(response);
+                        response.json = () => {
+                            videoProgressAtDecode.push(videoProgress.length);
+                            return json();
+                        };
+                    }
+                    return response;
+                }
                 throw new Error(`Unexpected route ${url}`);
             };
             const [{ importDirectorPack }, { uploadToInputSmart }, { uploadMedia }, { prepareLocalReferenceAudio }] =
@@ -95,22 +111,63 @@ try {
             } finally {
                 HTMLInputElement.prototype.click = inputClick;
             }
+            const videoFile = new File([block, 'tail'], 'timeline.mp4', { type: 'video/mp4' });
             const [video, image, audio] = await Promise.all([
-                uploadToInputSmart(new File([block, 'tail'], 'timeline.mp4', { type: 'video/mp4' })),
+                uploadToInputSmart(videoFile, (...args) => videoProgress.push(args)),
                 uploadMedia(new File([block, 'tail'], 'picture.png', { type: 'image/png' })),
                 prepareLocalReferenceAudio(new File([block, 'tail'], 'reference.mp4', { type: 'video/mp4' })),
             ]);
+
+            async function rejected(promise) {
+                try { await promise; } catch (error) { return error.message; }
+                throw new Error('Expected the transfer to reject');
+            }
+            const { setLocale } = await import(base + 'minimax_i18n.js');
+            setLocale('en');
+            async function failChunk(fixture) {
+                let attempts = 0;
+                let notifications = 0;
+                api.fetchApi = async (url) => {
+                    if (url === '/upload/image') return new Response('File too large', { status: 413 });
+                    attempts++;
+                    return fixture();
+                };
+                const message = await rejected(uploadToInputSmart(videoFile, () => notifications++));
+                return { attempts, notifications, message };
+            }
+            const explicitFailure = await failChunk(() => new Response('Chunk rejected', { status: 422 }));
+            const emptyFailure = await failChunk(() => new Response('', { status: 502 }));
+            const incomplete = await failChunk(() => Response.json({ status: 'ok' }));
+            const directPolicyCalls = [];
+            api.fetchApi = async (url) => {
+                directPolicyCalls.push(url);
+                if (url === '/upload/image') return new Response('Request size policy', { status: 400 });
+                return Response.json({ name: 'picture.png' });
+            };
+            const videoDirectPolicy = await rejected(uploadToInputSmart(videoFile));
+            const imageDirectPolicy = await uploadMedia(new File([block], 'picture.png', { type: 'image/png' }));
             return {
                 secure: isSecureContext, nativeAvailable, nativeCalls, directAttempts, uploads,
                 paths: [imported, video.name, image.name, audio.relPath],
+                video, videoProgress, videoProgressAtDecode, explicitFailure, emptyFailure, incomplete,
+                directPolicyCalls, videoDirectPolicy, imageDirectPolicy,
             };
         }, base);
         assert.equal(result.secure, secure, origin);
         assert.equal(result.nativeAvailable, secure, origin);
-        assert.equal(result.nativeCalls, secure ? 4 : 0, origin);
+        assert.equal(result.nativeCalls, secure ? 8 : 0, origin);
         assert.deepEqual(result.directAttempts.sort(), ['picture.png', 'timeline.mp4']);
         const packName = 'story.mmxpack.zip.bin.zip';  // Existing chunk filename normalization.
-        assert.deepEqual(result.paths, [packName, 'timeline.mp4', 'picture.png', 'reference/prepared.wav']);
+        assert.deepEqual(result.paths, [packName, 'timeline_2.mp4', 'picture.png', 'reference/prepared.wav']);
+        assert.deepEqual(result.video, { name: 'timeline_2.mp4', subfolder: 'loaded', type: 'input' });
+        assert.deepEqual(result.videoProgress, [[.5, 1, 2], [1, 2, 2]]);
+        assert.deepEqual(result.videoProgressAtDecode, [1, 2]);
+        assert.deepEqual(result.explicitFailure, { attempts: 1, notifications: 0, message: 'Chunk rejected' });
+        assert.deepEqual(result.emptyFailure, { attempts: 1, notifications: 0, message: 'Chunk upload failed (502)' });
+        assert.deepEqual(result.incomplete, { attempts: 2, notifications: 2, message: 'Chunk upload incomplete' });
+        assert.equal(result.videoDirectPolicy, 'Request size policy');
+        assert.deepEqual(result.imageDirectPolicy, { name: 'picture.png' });
+        assert.deepEqual(result.directPolicyCalls, ['/upload/image', '/upload/image', '/cinestack/h3/upload_chunk']);
         const ids = new Set();
         for (const [name, route, chunks] of [
             [packName, '/cinestack/h3/upload_chunk', 12],
@@ -124,13 +181,13 @@ try {
             assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
             parts.forEach((part, index) => {
                 const bytes = index === chunks - 1 && chunks === 2 ? 4 : 8 * 1024 * 1024;
-                assert.deepEqual(part, { url: route, id, bytes, index, total: chunks });
+                assert.deepEqual(part, { url: route, method: 'POST', id, bytes, partName: `${name}.part`, index, total: chunks });
             });
             ids.add(id);
         }
         assert.equal(ids.size, 4, origin);
         await page.close();
-        console.log(`Passed four chunked media upload routes on ${origin}`);
+        console.log(`Passed four chunked media upload routes, progress and failure handling on ${origin}`);
     }
 } finally {
     await browser.close();

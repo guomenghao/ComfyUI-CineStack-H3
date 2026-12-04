@@ -164,7 +164,6 @@ export function resolutionFromSelector(aspectRatio, megapixels, multiple = MINIM
     return { width, height, megapixels: mp, aspectRatio: row[0], multiple: mult };
 }
 
-export const IMAGE_BATCH_TASKS = new Set();
 export const FL2V_TASKS = new Set(["fl2v"]);
 /** Blank-canvas / subject-ref batch generation (not source-video editing). */
 export const VIDEO_BATCH_TASKS = new Set(["t2v", "i2v", "r2v", "mixed"]);
@@ -206,10 +205,6 @@ export function resolveSegmentTaskKey(segOrTask, globalTaskKey) {
         return MIXED_SEGMENT_TASKS.has(segKey) ? segKey : "t2v";
     }
     return segKey || globalKey || "t2v";
-}
-
-export function isImageBatchTask(taskKey) {
-    return IMAGE_BATCH_TASKS.has(taskKey);
 }
 
 export function isPromptBatchTask(taskKey) {
@@ -298,20 +293,15 @@ export function taskUsesReferenceAudios(taskKey) {
 }
 
 /** Default duration seconds for video batch / fl2v (→ 124 frames @ 24fps). */
-export function defaultDurationSec(taskKey) {
-    if (isImageBatchTask(taskKey)) return 0;
-    if (isVideoBatchTask(taskKey) || FL2V_TASKS.has(taskKey)) return 5;
+export function defaultDurationSec() {
     return 5;
 }
 
 export function defaultFrameCount(taskKey, fps = 24) {
-    if (isImageBatchTask(taskKey)) return 1;
-    return durationToMiniMaxFrames(defaultDurationSec(taskKey), Math.max(1, Number(fps) || 24));
+    return durationToMiniMaxFrames(defaultDurationSec(), Math.max(1, Number(fps) || 24));
 }
 
-export function minFrameCount(taskKey) {
-    if (isImageBatchTask(taskKey)) return 1;
-    if (isVideoBatchTask(taskKey) || FL2V_TASKS.has(taskKey)) return 5;
+export function minFrameCount() {
     return 5;
 }
 

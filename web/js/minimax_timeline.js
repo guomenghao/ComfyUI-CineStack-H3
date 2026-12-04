@@ -1,9 +1,11 @@
 import { ensureVideoOutputs } from "./cinestack_video_results.js";
 import { createDirectorHost, restoreDirectorRoot, showDirectorMountError } from "./cinestack_dom_host.js";
+import { uploadInputChunks } from "./cinestack_media_upload.js";
 // Modified for CineStack on 2026-10-13; see CHANGELOG.md and NOTICE.
 import { app } from "../../scripts/app.js";
 import { createSegmentSeedControl } from "./minimax_segment_seed.js";
-import { mountDirectorOverview, installDirectorQueueGuard, rememberQueueNodeDefinition } from "./cinestack_director_overview.js";
+import { mountDirectorOverview } from "./cinestack_director_overview.js";
+import { installDirectorQueueGuard, rememberQueueNodeDefinition } from "./cinestack_director_preflight.js";
 import { api } from "../../scripts/api.js";
 import {
     CUSTOM_ASPECT_RATIO,
@@ -48,9 +50,7 @@ import {
     taskUsesReferenceAudios,
     taskUsesReferenceImages,
     taskUsesReferenceVideo,
-    createUploadId,
     fileForComfyUpload,
-    safeUploadFilename,
 } from "./minimax_gen_timeline.js";
 import {
     IMAGE_BATCH_STYLES,
@@ -162,7 +162,6 @@ const MAX_THUMBS_PER_SEGMENT = 20;
 const THUMB_PREFETCH_BATCH = 6;
 const DIRECTOR_MIN_WIDTH = 900;
 const COMFY_UPLOAD_SOFT_LIMIT = 95 * 1024 * 1024;
-const MINIMAX_CHUNK_SIZE = 8 * 1024 * 1024;
 
 /** Segment continuity is opt-in; default off unless explicitly enabled in output. */
 function isContinuityEnabled(output) {
@@ -1496,31 +1495,6 @@ async function uploadToInput(file) {
     return resp.json();
 }
 
-async function uploadVideoChunked(file, onProgress) {
-    const filename = safeUploadFilename(file?.name, file?.type);
-    const uploadId = createUploadId();
-    const totalChunks = Math.ceil(file.size / MINIMAX_CHUNK_SIZE);
-    for (let i = 0; i < totalChunks; i++) {
-        const start = i * MINIMAX_CHUNK_SIZE;
-        const end = Math.min(start + MINIMAX_CHUNK_SIZE, file.size);
-        const body = new FormData();
-        body.append("upload_id", uploadId);
-        body.append("chunk_index", String(i));
-        body.append("total_chunks", String(totalChunks));
-        body.append("filename", filename);
-        body.append("chunk", file.slice(start, end), `${filename}.part`);
-        const resp = await api.fetchApi("/cinestack/h3/upload_chunk", { method: "POST", body });
-        if (!resp.ok) {
-            const text = await resp.text();
-            throw new Error(text || t("upload.chunkFailed", { status: resp.status }));
-        }
-        onProgress?.((i + 1) / totalChunks, i + 1, totalChunks);
-        const data = await resp.json();
-        if (data.name) return data;
-    }
-    throw new Error(t("upload.chunkIncomplete"));
-}
-
 async function uploadToInputSmart(file, onProgress) {
     if (file.size <= COMFY_UPLOAD_SOFT_LIMIT) {
         try {
@@ -1529,7 +1503,7 @@ async function uploadToInputSmart(file, onProgress) {
             if (!isUploadSizeError(err)) throw err;
         }
     }
-    return uploadVideoChunked(file, onProgress);
+    return uploadInputChunks(file, { onProgress });
 }
 
 function videoRelativePath(upload) {
@@ -4211,16 +4185,6 @@ class CineStackH3DirectorEditor {
         }
     }
 
-    _flushPendingThumbDrops() {
-        this._dropThumbsIfUnused(this._thumbIdsPendingDrop);
-        this._thumbIdsPendingDrop = [];
-    }
-
-    _invalidateVideoThumbs() {
-        this._thumbCache.clear();
-        this._thumbPending.clear();
-    }
-
     _usesSourceVideoThumbs() {
         return this.getDirectorMode() === "video";
     }
@@ -4338,7 +4302,9 @@ class CineStackH3DirectorEditor {
 
     supportsRunSelect() {
         const n = this.getRunnableSegmentCount();
-        if (n < 2) return false;
+        // A structural edit can leave one unselected shot. Keep the existing
+        // checked scope active until the user checks it or switches to All.
+        if (!n || (n === 1 && !this.isRunSelectEnabled())) return false;
         const mode = this.getDirectorMode();
         if (mode === "video") return true;
         if (mode === "fl2v") return true;
@@ -4355,6 +4321,24 @@ class CineStackH3DirectorEditor {
 
     isRunSelectEnabled() {
         return !!this.timeline.runSelectEnabled;
+    }
+
+    captureRunSelection() {
+        const rows = this.isFl2vMode() ? this.timeline.shots : this.timeline.segments;
+        return new Set((this.timeline.runSelection || [])
+            .map(index => rows?.[index]?.id)
+            .filter(id => id != null && id !== ""));
+    }
+
+    restoreRunSelection(ids) {
+        const rows = this.isFl2vMode() ? this.timeline.shots : this.timeline.segments;
+        this.timeline.runSelection = (rows || []).flatMap((row, index) => ids.has(row.id) ? [index] : []);
+    }
+
+    replaceEditedSegments(segments) {
+        const checked = this.captureRunSelection();
+        this.timeline.segments = segments;
+        this.restoreRunSelection(checked);
     }
 
     normalizeRunSelection() {
@@ -5462,41 +5446,6 @@ class CineStackH3DirectorEditor {
         input.click();
     }
 
-    async pickExistingReferenceVideo() {
-        if (!taskUsesReferenceVideo(this._activeRefVideoTaskKey())) return;
-        const currentValue = this.getRefVideoTarget()?.referenceVideo?.videoFile || "";
-        const picked = await this.chooseVideoInput({
-            title: t("mediaPicker.pickReferenceVideo"),
-            currentValue,
-        });
-        if (!picked?.relPath) return;
-        const slotEl = this.isGlobalMode() ? this.globalRefVideo : this.segRefVideo;
-        const nameEl = this.isGlobalMode() ? this.globalRefVideoNameEl : this.segRefVideoNameEl;
-        const status = t("upload.inProgress", { name: picked.fileName || picked.relPath });
-        if (slotEl) {
-            slotEl.classList.remove("has-img", "has-video");
-            slotEl.textContent = status;
-        }
-        if (nameEl) nameEl.textContent = status;
-        try {
-            const prep = await this._prepareVideoFrames({
-                fileName: picked.fileName || picked.relPath,
-                relPath: picked.relPath,
-                subfolder: picked.subfolder || "",
-                type: picked.type || "input",
-                statusPrefix: t("parse.refVideo"),
-                syncNativeFps: false,
-            });
-            this.getRefVideoTarget().referenceVideo = this._buildClipRecord(prep);
-            this.renderRefVideoSlot();
-            this.commit(false, { syncTimeline: true });
-        } catch (err) {
-            console.error("[MiniMax H3Director] reference video load failed:", err);
-            if (nameEl) nameEl.textContent = t("upload.refVideoFailed", { err: formatUploadError(err) });
-            this.renderRefVideoSlot();
-        }
-    }
-
     clearReferenceVideo() {
         const target = this.getRefVideoTarget();
         this._stopRefVideoPreviews();
@@ -5621,7 +5570,7 @@ class CineStackH3DirectorEditor {
             }
             cursor = end;
         }
-        this.timeline.segments = newSegs;
+        this.replaceEditedSegments(newSegs);
         this.commit();
     }
 
@@ -5633,20 +5582,22 @@ class CineStackH3DirectorEditor {
         const count = clamp(n, 2, Math.max(2, Math.floor(total / minFc)));
         const base = Math.floor(total / count);
         let rem = total - base * count;
-        this.timeline.segments = Array.from({ length: count }, () => {
+        this.replaceEditedSegments(Array.from({ length: count }, () => {
             const fc = base + (rem > 0 ? 1 : 0);
             if (rem > 0) rem -= 1;
             return {
                 id: uid(), frameCount: fc, length: fc, prompt: "", taskType: "", refs: [],
                 genImage: { imageFile: "" },
             };
-        });
+        }));
         this.commit();
     }
 
     genDeleteSelectedSegment() {
         if (this.timeline.segments.length <= 1) return;
+        const checked = this.captureRunSelection();
         this.timeline.segments.splice(this.selectedIndex, 1);
+        this.restoreRunSelection(checked);
         this.selectedIndex = clamp(this.selectedIndex, 0, this.timeline.segments.length - 1);
         this.commit();
     }
@@ -5895,6 +5846,7 @@ class CineStackH3DirectorEditor {
         if (fromRank < 0 || fromRank >= ordered.length) return;
         if (toRank < 0 || toRank >= ordered.length) return;
         if (fromRank === toRank) return;
+        const checked = this.captureRunSelection();
 
         // fl2v: reorder shots[] (source of truth), then rebuild segments.
         if (this.isFl2vMode()) {
@@ -5906,6 +5858,7 @@ class CineStackH3DirectorEditor {
             shots.splice(insertRank, 0, moved);
             this.timeline.shots = shots;
             syncFl2vFromShots(this);
+            this.restoreRunSelection(checked);
             this.selectedIndex = insertRank;
             updateFl2vDetailUI(this);
             this.updateVideoNameLabel();
@@ -5924,6 +5877,7 @@ class CineStackH3DirectorEditor {
             metas.splice(insertRank, 0, mMeta);
             this.timeline.segments = metas;
             normalizeImageBatchSegments(this);
+            this.restoreRunSelection(checked);
             this.selectedIndex = insertRank;
             this.updateVideoNameLabel();
             return;
@@ -5949,6 +5903,7 @@ class CineStackH3DirectorEditor {
             }
             this.timeline.segments = metas;
             this.normalizeGenSegments();
+            this.restoreRunSelection(checked);
             this.selectedIndex = insertRank;
             this.updateVideoNameLabel();
             return;
@@ -5980,6 +5935,7 @@ class CineStackH3DirectorEditor {
 
         this.setFrameMap(newMap);
         this.timeline.segments = newSegs;
+        this.restoreRunSelection(checked);
         this._syncPrimaryVideoFromClips(newMap);
         this.selectedIndex = insertRank;
         this._prefetchSegmentThumbs(0, Math.min(newMap.length, THUMB_PREFETCH_BATCH * 4));
@@ -7323,14 +7279,6 @@ class CineStackH3DirectorEditor {
         this.updateSegmentContinuityUI();
     }
 
-    getVideoViewUrl() {
-        return this.getClipViewUrl(0);
-    }
-
-    getSourceFrameIndex(logicalFrame) {
-        return this.getFrameMapEntry(logicalFrame).frame;
-    }
-
     _previewUrlEquals(videoEl, url) {
         if (!videoEl || !url) return false;
         const src = videoEl.currentSrc || videoEl.getAttribute("src") || videoEl.src || "";
@@ -7801,19 +7749,6 @@ class CineStackH3DirectorEditor {
         this.updateStageVisibility();
     }
 
-    _resetTimelineForReplaceUpload() {
-        const ids = this._liveVideoFileIdentities();
-        if (ids.length) this._thumbIdsPendingDrop = ids;
-        this._clearVideoState();
-        this.timeline.segments = [];
-        this.selectedIndex = 0;
-        this.currentFrame = 0;
-        if (this.seekBar) {
-            this.seekBar.value = 0;
-            this.seekBar.max = 0;
-        }
-    }
-
     _setSingleSegment(totalFrames) {
         const total = Math.max(0, totalFrames);
         this.timeline.segments = total > 0
@@ -7924,7 +7859,6 @@ class CineStackH3DirectorEditor {
                 console.error("[MiniMax H3Director] video load failed:", err);
                 this.videoNameEl.textContent = t("upload.loadFailed", { err: formatUploadError(err) });
                 this.updateVideoNameLabel();
-                this._flushPendingThumbDrops();
             } finally {
                 if (btn) {
                     btn.disabled = false;
@@ -8006,7 +7940,6 @@ class CineStackH3DirectorEditor {
             console.error("[MiniMax H3Director] video load failed:", err);
             this.videoNameEl.textContent = t("upload.loadFailed", { err: formatUploadError(err) });
             this.updateVideoNameLabel();
-            this._flushPendingThumbDrops();
         } finally {
             if (btn) {
                 btn.disabled = false;
@@ -8974,7 +8907,6 @@ class CineStackH3DirectorEditor {
         if (this.totalFramesWidget) this.totalFramesWidget.value = totalFrames;
         this.syncOutputUIFromTimeline();
         this.updateVideoNameLabel();
-        this._flushPendingThumbDrops();
         this._prefetchSegmentThumbs(0, Math.min(totalFrames, THUMB_PREFETCH_BATCH * 4));
         this.updateStageVisibility();
         this._syncStagePreview(this.currentFrame, { force: true });
@@ -9099,14 +9031,6 @@ class CineStackH3DirectorEditor {
                 vp.scrollLeft = Math.max(0, midRatio * nextW - vp.clientWidth / 2);
             });
         }
-    }
-
-    adjustZoom(delta) {
-        if (!this.zoomEnabled) return;
-        this.zoom = clamp(this.zoom + delta, 1, 10);
-        this.syncTimelineZoomUI();
-        this.applyZoomWidth();
-        this.scheduleRender();
     }
 
     frameToX(frame, width) { return (frame / Math.max(1, this.getTotalFrames())) * width; }
@@ -9793,7 +9717,7 @@ class CineStackH3DirectorEditor {
                 updateFl2vDetailUI(this);
                 this.updateVideoNameLabel();
             } else if (this.usesBatchTimeline()) {
-                this.timeline.segments = preview;
+                this.replaceEditedSegments(preview);
                 for (const seg of this.timeline.segments) {
                     const fc = Math.max(1, parseInt(seg.frameCount ?? seg.length, 10) || 1);
                     seg.frameCount = fc;
@@ -9836,7 +9760,7 @@ class CineStackH3DirectorEditor {
         const total = this.getTotalFrames();
         const ordered = [...(preview || [])].sort((a, b) => a.start - b.start);
         if (!ordered.length || total <= 0) {
-            this.timeline.segments = preview || [];
+            this.replaceEditedSegments(preview || []);
             return false;
         }
         const cropStart = clamp(Math.round(Number(ordered[0].start) || 0), 0, total);
@@ -9847,7 +9771,7 @@ class CineStackH3DirectorEditor {
             total,
         );
         if (cropStart <= 0 && cropEnd >= total) {
-            this.timeline.segments = preview;
+            this.replaceEditedSegments(preview);
             return false;
         }
 
@@ -9858,12 +9782,12 @@ class CineStackH3DirectorEditor {
         this.timeline.totalFrames = croppedMap.length;
         this._syncPrimaryVideoFromClips(croppedMap);
         this.timeline.videoWorkspace = null;
-        this.timeline.segments = ordered.flatMap((seg) => {
+        this.replaceEditedSegments(ordered.flatMap((seg) => {
             const start = Math.max(cropStart, Number(seg.start) || 0);
             const end = Math.min(cropEnd, (Number(seg.start) || 0) + (Number(seg.length) || 0));
             if (end - start < MIN_SEG) return [];
             return [{ ...seg, start: start - cropStart, length: end - start }];
-        });
+        }));
         this.selectedIndex = Math.max(
             0,
             this.timeline.segments.findIndex((seg) => seg.id === selectedId),
@@ -9902,7 +9826,7 @@ class CineStackH3DirectorEditor {
                 newSegs.push({ id: uid(), start: frame, length: end - frame, prompt: "", taskType: "", refs: [], referenceVideo: {} });
             } else newSegs.push({ ...seg });
         }
-        this.timeline.segments = newSegs;
+        this.replaceEditedSegments(newSegs);
         this.selectedSplitFrame = null;
         this.commit();
         this.updateSplitPointUI();
@@ -9934,7 +9858,7 @@ class CineStackH3DirectorEditor {
         const forced = new Set([0, total, ...clipBounds]);
         const newSegs = this._buildSegmentsFromSplitPoints([...points], forced);
         if (!newSegs?.length) return;
-        this.timeline.segments = newSegs;
+        this.replaceEditedSegments(newSegs);
         this.selectedSplitFrame = null;
         this.commit();
         this.updateSplitPointUI();
@@ -10059,7 +9983,7 @@ class CineStackH3DirectorEditor {
         const right = segs[rightIdx];
         left.length = (parseInt(left.length, 10) || 0) + (parseInt(right.length, 10) || 0);
         segs.splice(rightIdx, 1);
-        this.timeline.segments = segs;
+        this.replaceEditedSegments(segs);
         this.selectedSplitFrame = null;
         this.selectedIndex = Math.max(0, rightIdx - 1);
         this.commit();
@@ -10143,7 +10067,7 @@ class CineStackH3DirectorEditor {
                 this.setSmartSplitMessage(t("smartSplit.noSegments"));
                 return;
             }
-            this.timeline.segments = newSegs;
+            this.replaceEditedSegments(newSegs);
             this.selectedIndex = 0;
             this.selectedSplitFrame = null;
             this.commit();
@@ -10368,6 +10292,7 @@ class CineStackH3DirectorEditor {
         const start = Math.max(0, parseInt(seg.start, 10) || 0);
         const len = Math.max(0, parseInt(seg.length, 10) || 0);
         this.selectedSplitFrame = null;
+        const checked = this.captureRunSelection();
 
         // Remove segment UI entry first, then cut matching frames from the
         // logical timeline so preview / export no longer include that range.
@@ -10407,6 +10332,7 @@ class CineStackH3DirectorEditor {
         if (this.totalFramesWidget) this.totalFramesWidget.value = total;
 
         this.compactSegmentsAfterDelete();
+        this.restoreRunSelection(checked);
 
         this.selectedIndex = clamp(idx, 0, Math.max(0, this.timeline.segments.length - 1));
         this.currentFrame = clamp(this.currentFrame, 0, Math.max(0, total - 1));
@@ -13425,7 +13351,11 @@ app.registerExtension({
                 node._cineStackEditor?.flushTimelineSync?.();
             }
         };
-        installDirectorQueueGuard(flushDirectors, clearAllDirectorRunStatus);
+        installDirectorQueueGuard(app, {
+            directorForNode: (node) => node._cineStackEditor?.overview?.queuePreflight,
+            flushDirectors,
+            clearRunStatus: clearAllDirectorRunStatus,
+        });
 
         api.addEventListener("cinestack_h3_progress", ({ detail }) => {
             findDirectorNode(detail?.node_id)?._cineStackEditor?.setRunProgress?.(detail);

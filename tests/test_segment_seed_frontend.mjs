@@ -10,10 +10,14 @@ const { chromium } = require('playwright');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Type', req.url.endsWith('.js') ? 'text/javascript' : 'text/html');
-  if (req.url === '/scripts/app.js') return res.end('export const app = { graph: {_nodes:[], links:{}}, registerExtension(x){(globalThis.extensions ||= []).push(x)} };');
+  if (req.url === '/scripts/app.js') return res.end('export const app = { graph: {_nodes:[], links:{},setDirtyCanvas(){}}, canvas:{ds:{scale:1},setDirty(){}}, registerExtension(x){(globalThis.extensions ||= []).push(x)} };');
   if (req.url === '/scripts/api.js') return res.end('export const api = new EventTarget(); api.fetchApi = async () => new Response("{}", {status:200});');
   if (req.url.startsWith('/web/js/')) {
-    try { return res.end(await fs.readFile(path.join(root, req.url))); }
+    try {
+      let source = await fs.readFile(path.join(root, req.url), 'utf8');
+      if (req.url === '/web/js/minimax_timeline.js') source += '\nexport { CineStackH3DirectorEditor };';
+      return res.end(source);
+    }
     catch { res.statusCode = 404; return res.end(); }
   }
   res.end('<html><meta charset="utf-8"><style>body{font:14px system-ui;background:#181818;color:#ddd;padding:24px}#fixture{width:390px;padding:16px;border:1px solid #444;border-radius:6px}input{color:#ddd;background:#242424;border:1px solid #555;padding:6px}</style><h2>分段一采 seed</h2><div id="fixture"></div></html>');
@@ -33,7 +37,7 @@ try {
     const gen = await import('/web/js/minimax_gen_timeline.js');
     const batch = await import('/web/js/minimax_image_batch.js');
     const witness = await import('/web/js/minimax_external_witness.js');
-    await import('/web/js/minimax_timeline.js');
+    const {CineStackH3DirectorEditor} = await import('/web/js/minimax_timeline.js');
     await import('/web/js/minimax_refine.js');
     const checks = [];
     const check = (ok, name) => { if (!ok) throw new Error(name); checks.push(name); };
@@ -153,6 +157,63 @@ try {
     check(witness.buildExternalGroupsWitness(director).groups[0].first_pass_seed === '0', 'external witness carries explicit seed');
     const { app } = await import('/scripts/app.js');
     const { api } = await import('/scripts/api.js');
+    function selectionEditor({fl2v = false} = {}) {
+      const task = fl2v ? 'fl2v — 首尾帧生视频(First Last Frame to Video)' : 'r2v — 参考主体生视频(Reference to Video)';
+      const segments = Array.from({length:5}, (_, i) => ({id:`shot-${i + 1}`, start:i * 124,
+        length:124, frameCount:124, durationSec:5, prompt:`Shot ${i + 1}`,
+        first_pass_seed:i === 2 ? '18446744073709551615' : String(i), refs:[]}));
+      const timeline = {version:5, timelineMode:fl2v ? 'fl2v' : 'prompt_batch', editMode:'segment',
+        frameRate:24, executionMode:'first_pass', global:{taskType:task}, segments,
+        ...(fl2v ? {shots:segments.map(s => fl.newFl2vShot(s))} : {}),
+        output:{mode:'fixed', width:864, height:480, audioMode:'mute', exportMode:'all'}};
+      const values = {task_type:task, global_prompt:'', timeline_data:JSON.stringify(timeline),
+        frame_rate:24, total_frames:620, width:864, height:480, ref_max_size:864, seed:100};
+      const mount = document.createElement('main');
+      document.body.append(mount);
+      const node = {id:56, type:'CineStackH3Director', comfyClass:'CineStackH3Director', mode:0,
+        size:[1340, 1600], flags:{}, inputs:[], widgets:Object.entries(values).map(([name, value]) => ({name, value,
+          options:{values:name === 'task_type' ? [task] : []}})), setDirtyCanvas(){},
+        setSize(size){this.size=size;}, computeSize(){return this.size;}};
+      node.graph = app.graph = {_nodes:[node], links:{}, setDirtyCanvas(){}};
+      const live = new CineStackH3DirectorEditor(node, mount, {name:'timeline_ui', options:{}, element:mount});
+      node._cineStackEditor = live;
+      return live;
+    }
+    function selection(live) {
+      live.flushTimelineSync();
+      const timeline = JSON.parse(live.timelineWidget.value);
+      const rows = timeline.shots || timeline.segments;
+      return {enabled:timeline.runSelectEnabled, indices:timeline.runSelection,
+        ids:timeline.runSelection.map(i=>rows[i].id), seeds:timeline.runSelection.map(i=>rows[i].first_pass_seed)};
+    }
+    for (const isFl2v of [false, true]) {
+      const name = isFl2v ? 'FL2V' : 'R2V';
+      const live = selectionEditor({fl2v:isFl2v});
+      live.timeline.runSelectEnabled = true;
+      live.setRunSelectionAll(false);
+      live.reorderSegmentsByRank(0, 1);
+      live.reorderSegmentsByRank(1, 0);
+      check(selection(live).enabled && !selection(live).indices.length, `${name}: explicit empty survives editing`);
+      live.toggleSegmentRun(2);
+      live.reorderSegmentsByRank(2, 0);
+      const moved = selection(live);
+      check(moved.indices[0] === 0 && moved.ids.join(',') === 'shot-3'
+        && moved.seeds[0] === '18446744073709551615', `${name}: reorder keeps original shot and exact seed`);
+      live.reorderSegmentsByRank(0, 2);
+      const remove = isFl2v ? fl.removeFl2vShot : batch.deleteImageBatchGroup;
+      remove(live, 0);
+      const shifted = selection(live);
+      check(shifted.indices[0] === 1 && shifted.ids.join(',') === 'shot-3'
+        && shifted.seeds[0] === moved.seeds[0], `${name}: deleting first shot retains original third shot`);
+      remove(live, 1);
+      const removed = selection(live);
+      check(removed.enabled && !removed.indices.length, `${name}: deleting selected shot leaves selection empty`);
+      remove(live, 0);
+      remove(live, 0);
+      const onlyRemaining = selection(live);
+      check(onlyRemaining.enabled && !onlyRemaining.indices.length, `${name}: one unselected shot cannot turn into an all-shots run`);
+      live.overview.dispose();
+    }
     const refineNode = {id:39,type:'CineStackH3DirectorRefine',widgets:[
       {name:'mode',value:'refine'}, {name:'refine_only',value:true},
       {name:'confirm_first_pass',value:false}, {name:'seed_mode',value:'inherit'},
@@ -174,16 +235,32 @@ try {
     api.fetchApi = async (_url, options) => {
       posted = JSON.parse(options.body); return new Response(JSON.stringify(data),{status:200});
     };
+    function waitForCacheStatus(body, expected) {
+      if (body.textContent.includes(expected)) return Promise.resolve(body.textContent);
+      return new Promise((resolve, reject) => {
+        const observer = new MutationObserver(() => {
+          const text = body.textContent;
+          if (!text.includes(expected)) return;
+          clearTimeout(timeout);
+          observer.disconnect();
+          resolve(text);
+        });
+        const timeout = setTimeout(() => {
+          observer.disconnect();
+          reject(new Error(`Cache status did not reach "${expected}"; current status: ${body.textContent}`));
+        }, 5000);
+        observer.observe(body, { childList: true, subtree: true, characterData: true });
+      });
+    }
     globalThis.extensions.find(e=>e.name==='ComfyUI.CineStackH3DirectorRefine').nodeCreated(refineNode);
-    await new Promise(resolve=>setTimeout(resolve,400));
+    const { body, refresh } = refineNode._mmxFirstPassCacheUI;
+    let text = await waitForCacheStatus(body, '仅二采：当前不能执行');
     check(posted.refine.refine_only===true, 'strict mode included in status request');
-    let text=refineNode._mmxFirstPassCacheUI.body.textContent;
     check(text.includes('仅二采：当前不能执行') && text.includes('第 3 段') && text.includes('18446744073709551615'), 'status shows segment reason and exact expected seed');
     data={...data,matches:true,matched_count:5,can_confirm_refine:true,
       segments:[{...data.segments[0],matches:true,cached_seed_text:'18446744073709551615',diff_keys:[]}],diff_keys:[]};
-    refineNode._mmxFirstPassCacheUI.refresh.click();
-    await new Promise(resolve=>setTimeout(resolve,50));
-    text=refineNode._mmxFirstPassCacheUI.body.textContent;
+    refresh.click();
+    text = await waitForCacheStatus(body, '仅二采：缓存元数据匹配');
     check(text.includes('仅二采：缓存元数据匹配') && text.includes('缓存 seed：18446744073709551615'), 'status displays strict success without uint64 rounding');
     return checks;
   });

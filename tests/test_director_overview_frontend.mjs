@@ -97,7 +97,7 @@ try {
   check(await page.evaluate(()=>refine.widgets.find(w=>w.name==='refine_only').value)===false,'UI mode never mutates wired Refine widgets');
   const asyncChecks = await page.evaluate(async () => {
     const {api}=await import('/scripts/api.js'); const {app}=await import('/scripts/app.js');
-    const {connectedOverviewRefine}=await import('/web/js/cinestack_director_overview.js');
+    const {connectedRefineForDirector}=await import('/web/js/minimax_refine.js');
     const checks=[]; const check=(ok,name)=>{if(!ok)throw new Error(name);checks.push(name)};
     const overview=editor.overview;
     const originalFetch=api.fetchApi; let release, started;
@@ -117,8 +117,8 @@ try {
     refine.widgets.find(w=>w.name==='skip_fl2v').value=false;
     const reroute={id:88,type:'Reroute',mode:0,inputs:[{name:'',link:88}]};
     app.graph._nodes.push(reroute);app.graph.links[1]={origin_id:88};app.graph.links[88]={origin_id:39};
-    check(connectedOverviewRefine(editor.node)===refine,'Refine resolver follows Reroute');
-    app.graph.links[88]={origin_id:88};check(connectedOverviewRefine(editor.node)===null,'Refine resolver stops on Reroute cycle');
+    check(connectedRefineForDirector(editor.node)===refine,'Refine resolver follows Reroute');
+    app.graph.links[88]={origin_id:88};check(connectedRefineForDirector(editor.node)===null,'Refine resolver stops on Reroute cycle');
     app.graph.links[1]={origin_id:39};overview.update();await overview.checkCache();
     const globalSeed=editor.node.widgets.find(w=>w.name==='seed');const saved=globalSeed.value;
     const row=editor.timeline.segments[1];const fixed=row.first_pass_seed;
@@ -216,7 +216,7 @@ try {
   const preflightChecks = await page.evaluate(async () => {
     const {app}=await import('/scripts/app.js');
     const {api}=await import('/scripts/api.js');
-    const {installDirectorQueueGuard,rememberQueueNodeDefinition}=await import('/web/js/cinestack_director_overview.js');
+    const {installDirectorQueueGuard}=await import('/web/js/cinestack_director_preflight.js');
     const checks=[];const check=(ok,name)=>{if(!ok)throw new Error(name);checks.push(name)};
     const overview=editor.overview;
     const savedSeeds=JSON.stringify(editor.timeline.segments.map(s=>s.first_pass_seed));
@@ -225,12 +225,25 @@ try {
     check(overview.stageConflict && overview.queue.disabled,'rolling All plus legacy confirmation is blocked before submission');
     check(!overview.recovery.hidden && overview.recovery.textContent.includes('滚动生成＋全部导出'),'conflict explains why and how to choose a stage');
     check(overview.root.querySelector('.cs-run-summary').textContent.includes('3 段 · 滚动生成 · 全部导出'),'run summary shows selected count and output modes');
-    rememberQueueNodeDefinition({name:'SaveFixture',output_node:true});
+    const extension=globalThis.extensions.find(item=>item.name==='ComfyUI.CineStackH3DirectorPlugin');
+    class SaveFixture {}
+    await extension.beforeRegisterNodeDef(SaveFixture,{name:'SaveFixture',output_node:true});
     let reachable=true;
-    app.graphToPrompt=async()=>({output:{56:{class_type:'CineStackH3Director',inputs:{timeline_data:editor.timelineWidget.serializeValue(editor.node)}},90:{class_type:'SaveFixture',inputs:reachable?{images:['56',0]}:{}},91:{class_type:'SaveFixture',inputs:{}}}});
+    app.graphToPrompt=async()=>{
+      const timeline=editor.timeline;
+      const sink=timeline.output.rollingGeneration
+        ? {video:['56',timeline.executionMode==='first_pass'?8:9]} : {images:['56',0]};
+      return {output:{56:{class_type:'CineStackH3Director',inputs:{
+        seed:editor.node.widgets.find(w=>w.name==='seed').value,
+        timeline_data:editor.timelineWidget.serializeValue(editor.node),
+      }},90:{class_type:'SaveFixture',inputs:reachable?sink:{}},91:{class_type:'SaveFixture',inputs:{}}}};
+    };
     let flushes=0;
-    installDirectorQueueGuard(()=>{flushes++;editor.flushTimelineSync()},()=>{});
-    const installed=app.queuePrompt;installDirectorQueueGuard(()=>{},()=>{});
+    const flushTimelineSync=editor.flushTimelineSync;
+    editor.flushTimelineSync=function(...args){flushes++;return flushTimelineSync.apply(this,args)};
+    await extension.setup();
+    const installed=app.queuePrompt;
+    installDirectorQueueGuard(app,{});
     check(app.queuePrompt===installed,'global queue guard installs once');
     const before=globalThis.queued;
     overview.root.open=false;
@@ -250,8 +263,10 @@ try {
     reachable=true;
     await app.queuePrompt(0,1,{queueNodeIds:['91']});
     check(globalThis.queued===before+3,'partial execution ignores Directors outside requested dependencies');
+    await app.queuePrompt(0,1,['91']);
+    check(globalThis.queued===before+4,'legacy partial-run argument keeps the same dependency scope');
     editor.node.mode=4;await app.queuePrompt(0,1);editor.node.mode=0;
-    check(globalThis.queued===before+4,'bypassed Director does not block queue');
+    check(globalThis.queued===before+5,'bypassed Director does not block queue');
     editor.timeline.output.exportMode='segments';overview.update();
     check(!overview.stageConflict,'segment export keeps legacy mixed-stage behavior');
     editor.timeline.output.exportMode='all';
@@ -265,9 +280,28 @@ try {
     check([...overview.rows.values()].some(v=>!v.diff.hidden && v.diff.open),'cache recovery opens concrete segment differences');
     globalThis.forceMatch=true;await app.queuePrompt(0,1);
     check(globalThis.queued===count+1,'main Run rechecks and accepts matching second-pass caches');
+    const cacheChecksBefore=posts.length;
+    await overview.submit();
+    check(globalThis.queued===count+2,'workbench submits strict second pass once through the installed guard');
+    check(posts.length===cacheChecksBefore+1,'workbench strict submission checks the cache once before the host queues');
+    const fetch=api.fetchApi;
+    let releaseCache, cacheStarted;
+    const started=new Promise(resolve=>cacheStarted=resolve);
+    api.fetchApi=async(...args)=>{
+      cacheStarted();
+      await new Promise(resolve=>releaseCache=resolve);
+      return fetch(...args);
+    };
+    const pendingRun=app.queuePrompt(0,1);
+    await started;
+    check(await app.queuePrompt(0,1)===false && globalThis.queued===count+2,'a pending queue preflight rejects a duplicate Run');
+    app.rootGraph={...app.graph};
+    releaseCache();
+    check(await pendingRun===false && globalThis.queued===count+2,'changing the active graph during cache validation cancels submission');
+    delete app.rootGraph;
     // A disconnected service must never be treated as a matching cache.
-    const fetch=api.fetchApi;api.fetchApi=async()=>{throw new Error('offline')};
-    check(await app.queuePrompt(0,1)===false && globalThis.queued===count+1,'cache request failure stops strict second pass before submission');
+    api.fetchApi=async()=>{throw new Error('offline')};
+    check(await app.queuePrompt(0,1)===false && globalThis.queued===count+2,'cache request failure stops strict second pass before submission');
     check(overview.recovery.textContent.includes('offline'),'failed cache request has a visible retry action');
     api.fetchApi=fetch;
     const originalGraphToPrompt=app.graphToPrompt;
@@ -284,9 +318,65 @@ try {
     check(editor.timeline.output.rollingGeneration===true && globalThis.queued===mismatchCount,'enable rolling action persists without auto-generation');
     await app.queuePrompt(0,1);
     check(globalThis.queued===mismatchCount+1,'file VIDEO queues after explicit rolling fix');
-    app.graphToPrompt=originalGraphToPrompt;globalThis.forceMatch=false;
+    app.graphToPrompt=async()=>{
+      const payload=await originalGraphToPrompt();
+      payload.output[90].inputs={images:['56',0]};
+      return payload;
+    };
+    const wiringCount=globalThis.queued;
+    check(await app.queuePrompt(0,1)===false && globalThis.queued===wiringCount,'rolling blocks only-legacy image save wiring before queue');
+    check(overview.recovery.textContent.includes('images') && overview.recovery.textContent.includes('#90'),'rolling output problem names the actual port and downstream node');
+    const legacySinkPrompt=app.graphToPrompt;
+    app.graphToPrompt=async()=>{
+      const payload=await legacySinkPrompt();
+      payload.output[90].inputs.video=['56',8];
+      return payload;
+    };
+    await app.queuePrompt(0,1);
+    check(globalThis.queued===wiringCount+1,'a usable first-pass file consumer keeps a mixed rolling graph runnable');
+
+    editor.timeline.runSelectEnabled=true;editor.timeline.runSelection=[2];overview.update();
+    app.graphToPrompt=async()=>{
+      const payload=await originalGraphToPrompt();
+      const timeline=JSON.parse(payload.output[56].inputs.timeline_data);
+      timeline.runSelection=[0,1,2,3,4];
+      payload.output[56].inputs.timeline_data=JSON.stringify(timeline);
+      return payload;
+    };
+    check(await app.queuePrompt(0,1)===false && globalThis.queued===wiringCount+1,'API run scope that silently changes to all shots is blocked before queue');
+    app.graphToPrompt=async()=>{
+      const payload=await originalGraphToPrompt();
+      const timeline=JSON.parse(payload.output[56].inputs.timeline_data);
+      timeline.segments[2].first_pass_seed='944';
+      payload.output[56].inputs.timeline_data=JSON.stringify(timeline);
+      return payload;
+    };
+    check(await app.queuePrompt(0,1)===false && globalThis.queued===wiringCount+1,'API seed drift in a checked shot is blocked before queue');
+
+    app.graphToPrompt=originalGraphToPrompt;
+    const statusFetch=api.fetchApi;
+    let deliveryStatus='blocked';
+    api.fetchApi=async(url,request)=>{
+      const response=await statusFetch(url,request);
+      if (!url.includes('first_pass_cache_status')) return response;
+      const data=await response.json();
+      data.submit_preflight={status:deliveryStatus,issues:deliveryStatus==='blocked'?[{
+        code:'neighbor_missing',segment:3,neighbor:2,side:'left',
+        message:'第 3 段左接点需要第 2 段缓存：缺少可读取的首尾画面缓存。',
+        message_en:'Shot 3 needs shot 2 for its left boundary.',
+      }]:[]};
+      return Response.json(data);
+    };
+    check(await app.queuePrompt(0,1)===false && globalThis.queued===wiringCount+1,'partial first pass checks blocked neighboring cache before host submission');
+    check(overview.recovery.textContent.includes('第 3 段左接点') && overview.recovery.textContent.includes('第 2 段'),'cache failure shows the actual segment, side, and neighbor before queue');
+    deliveryStatus='unverified';
+    await app.queuePrompt(0,1);
+    check(globalThis.queued===wiringCount+2,'external or legacy result awaiting execution verification keeps the original fallback');
+    api.fetchApi=statusFetch;
+    globalThis.forceMatch=false;
     editor.timeline.runSelectEnabled=true;editor.timeline.runSelection=[0,1,3];overview.setMode('legacy');
     delete app.graphToPrompt;
+    editor.flushTimelineSync=flushTimelineSync;
     return checks;
   });checks.push(...preflightChecks);
   await page.locator('.cs-row').nth(3).locator('.cs-title').click();

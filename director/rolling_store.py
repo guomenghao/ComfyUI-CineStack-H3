@@ -4,10 +4,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 
+import folder_paths
+
+from ..lib.managed_paths import resolve_under_root
 from ..lib.video_ranges import compose_ranges
 from .execution_mode import director_execution_mode, rolling_full_export
-from .segment_cache import _cache_root, first_pass_cache_fingerprint
+from .segment_cache import _cache_dir_or_none, _cache_root, first_pass_cache_fingerprint
 from .audio_export import resolve_audio_mode
 from .low_memory import _has_audio
 
@@ -24,6 +28,98 @@ def _stamp(path):
     return {"size": info.st_size, "mtime_ns": info.st_mtime_ns}
 
 
+def _clip_canvas(clips):
+    return max(clip["width"] for clip in clips), max(clip["height"] for clip in clips)
+
+
+def _output_path(value):
+    root = Path(folder_paths.get_output_directory())
+    return resolve_under_root(root / value, root)
+
+
+def _read_entries(path):
+    path = _output_path(path)
+    if path is None:
+        raise ValueError("滚动成片索引必须位于 ComfyUI 输出目录内。")
+    if not path.exists():
+        return {}
+    payload = _read(path)
+    if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("segments"), dict):
+        raise ValueError("滚动成片索引格式无效；请指定已有完整 manifest 或使用新的缓存名。")
+    return payload["segments"]
+
+
+def _base_manifest(plan):
+    return str((plan.raw.get("output") or {}).get("rollingBaseManifest") or "").strip()
+
+
+def _unselected_stage_issues(plan, entries, selected, stage, *, compare_identity, pending_indices=frozenset()):
+    for seg in plan.segments:
+        if seg.index in selected or seg.index in pending_indices:
+            continue
+        number = seg.timeline_index + 1
+        label = f"第 {number} 段"
+        label_en = f"Shot {number}"
+        stage_name = "一采" if stage == "first" else "最终"
+        stage_name_en = "first-pass" if stage == "first" else "final"
+        missing = {"code": "rolling_stage_missing", "segment": number, "stage": stage}
+        mismatch = {**missing, "code": "rolling_stage_mismatch"}
+        record = entries.get(str(seg.index), {})
+        if not isinstance(record, dict):
+            yield {**mismatch, "message": f"{label}：已有视频记录损坏",
+                   "message_en": f"{label_en} has a damaged saved video record."}
+            continue
+        clip = record.get(stage)
+        if not clip:
+            yield {**missing, "message": f"{label}：缺少{stage_name}视频记录",
+                   "message_en": f"{label_en} has no saved {stage_name_en} video."}
+            continue
+        if compare_identity:
+            expected = first_pass_cache_fingerprint(seg, plan)
+            stored = record.get("identity", {})
+            if not isinstance(stored, dict):
+                yield {**mismatch, "message": f"{label}：已有结果身份记录损坏",
+                       "message_en": f"{label_en} has damaged identity metadata for its saved video."}
+            else:
+                diff = [k for k in sorted(set(expected) | set(stored)) if expected.get(k) != stored.get(k)]
+                if diff:
+                    yield {**mismatch, "message": f"{label}：已有结果身份不符（{', '.join(diff)}）",
+                           "message_en": f"{label_en} has different saved settings ({', '.join(diff)})."}
+        if record.get("audio_mode") != resolve_audio_mode(plan):
+            yield {**mismatch, "message": f"{label}：音频模式已变化",
+                   "message_en": f"{label_en} uses a different saved audio mode."}
+        try:
+            media = _output_path(clip["path"])
+            if media is None or media.suffix.lower() != ".mp4":
+                raise ValueError("旧视频必须为 ComfyUI 输出目录内的 MP4")
+            if _stamp(media) != clip["stamp"]:
+                yield {**mismatch, "message": f"{label}：视频文件被替换或修改",
+                       "message_en": f"{label_en}'s saved video file has changed."}
+            for key in ("start_frame", "frames", "width", "height"):
+                if type(clip[key]) is not int or clip[key] < (0 if key == "start_frame" else 1):
+                    raise ValueError(f"{key} 无效")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            yield {**mismatch, "message": f"{label}：视频缺失或记录损坏（{exc}）",
+                   "message_en": f"{label_en}'s saved video is missing or its record is damaged."}
+
+
+def inspect_unselected_stages(node_id, plan):
+    """Check known disk records without importing a manifest or reserving a store."""
+    if not rolling_full_export(plan) or plan.run_indices is None:
+        return None, frozenset(), []
+    root = _cache_dir_or_none(node_id)
+    entries = _read_entries(root / "rolling_videos.json") if root is not None else {}
+    selected = plan.run_indices
+    stage = "first" if director_execution_mode(plan) == "first_pass" else "final"
+    # A legacy manifest can only provide slots missing from the index. Checking
+    # those here would require knowing which exact clip the importer will use.
+    pending = frozenset(seg.index for seg in plan.segments
+                        if seg.index not in selected and str(seg.index) not in entries) if _base_manifest(plan) else frozenset()
+    issues = list(_unselected_stage_issues(plan, entries, selected, stage,
+                                          compare_identity=False, pending_indices=pending))
+    return entries, pending, issues
+
+
 class RollingStore:
     def __init__(self, plan, node_id):
         self.plan = plan
@@ -34,17 +130,12 @@ class RollingStore:
         self.selected = set(range(len(plan.segments))) if plan.run_indices is None else set(plan.run_indices)
         self.full = rolling_full_export(plan)
         self.stage = "first" if director_execution_mode(plan) == "first_pass" else "final"
-        self.entries = {}
+        self.entries = _read_entries(self.path)
         self.imported = False
-        if self.path.exists():
-            payload = _read(self.path)
-            if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("segments"), dict):
-                raise ValueError("滚动成片索引格式无效；请指定已有完整 manifest 或使用新的缓存名。")
-            self.entries = payload["segments"]
-        source = str((plan.raw.get("output") or {}).get("rollingBaseManifest") or "").strip()
+        source = _base_manifest(plan)
         if self.full and source and any(seg.index not in self.selected and str(seg.index) not in self.entries
                                         for seg in plan.segments):
-            self._import_manifest(Path(source).expanduser())
+            self._import_manifest(source)
         if self.full:
             pack = plan.refine or {}
             if director_execution_mode(plan) == "legacy" and pack.get("enabled") and pack.get("confirm_first_pass"):
@@ -52,8 +143,11 @@ class RollingStore:
             self._validate_unselected()
 
     def _import_manifest(self, path):
-        if path.is_dir():
-            path = path / "manifest.json"
+        path = _output_path(path)
+        if path is not None and path.is_dir():
+            path = _output_path(path / "manifest.json")
+        if path is None or path.suffix.lower() != ".json":
+            raise ValueError("旧版 manifest 必须位于 ComfyUI 输出目录内。")
         payload = _read(path)
         if not isinstance(payload, dict) or payload.get("mode") != "rolling" or payload.get("status") != "completed":
             raise ValueError("已有结果必须是成功完成的滚动生成 manifest.json。")
@@ -86,49 +180,42 @@ class RollingStore:
                 if info and merged:
                     # Resolve beside the manifest first, supporting moved output folders.
                     name = Path(str(merged["path"]).replace("\\", "/")).name
-                    candidate = path.parent / name
-                    source = candidate if candidate.is_file() else Path(merged["path"])
-                    if source.is_file():
-                        record[stage] = {**info, "path": str(source.resolve()), "stamp": _stamp(source),
+                    candidate = _output_path(path.parent / name)
+                    source = candidate if candidate is not None and candidate.is_file() else _output_path(merged["path"])
+                    if source is not None and source.suffix.lower() == ".mp4" and source.is_file():
+                        record[stage] = {**info, "path": str(source), "stamp": _stamp(source),
                                          "audio": _has_audio(source), "segment": seg.timeline_index + 1}
             self.entries[str(seg.index)] = record
         self.imported = True
 
-    def _validate_unselected(self):
-        problems = []
-        for seg in self.plan.segments:
-            if seg.index in self.selected:
-                continue
-            label = f"第 {seg.timeline_index + 1} 段"
-            record = self.entries.get(str(seg.index), {})
-            clip = record.get(self.stage)
-            if not clip:
-                problems.append(f"{label}：缺少{'一采' if self.stage == 'first' else '最终'}视频记录")
-                continue
-            expected = first_pass_cache_fingerprint(seg, self.plan)
-            stored = record.get("identity", {})
-            diff = [k for k in sorted(set(expected) | set(stored)) if expected.get(k) != stored.get(k)]
-            if diff:
-                problems.append(f"{label}：已有结果身份不符（{', '.join(diff)}）")
-            if record.get("audio_mode") != resolve_audio_mode(self.plan):
-                problems.append(f"{label}：音频模式已变化")
-            try:
-                if _stamp(clip["path"]) != clip["stamp"]:
-                    problems.append(f"{label}：视频文件被替换或修改")
-                for key in ("start_frame", "frames", "width", "height"):
-                    if type(clip[key]) is not int or clip[key] < (0 if key == "start_frame" else 1):
-                        raise ValueError(f"{key} 无效")
-            except (OSError, KeyError, TypeError, ValueError) as exc:
-                problems.append(f"{label}：视频缺失或记录损坏（{exc}）")
+    def _validate_unselected(self, *, after_sampling=False):
+        problems = [issue["message"] for issue in _unselected_stage_issues(
+            self.plan, self.entries, self.selected, self.stage, compare_identity=True,
+        )]
         if problems:
-            raise ValueError("滚动全部导出已停止，未开始采样：\n" + "\n".join(problems)
+            progress = "本轮选中段已生成，整片合并已停止" if after_sampling else "滚动全部导出已停止，未开始采样"
+            raise ValueError(progress + "：\n" + "\n".join(problems)
                              + "\n可指定旧版完整输出的 manifest.json，或改为分段导出；不会自动补跑未选段。")
+
+    def _publish_full_stage(self, run, stage, clips):
+        name = "timeline_first_pass.mp4" if stage == "first" else "timeline_final.mp4"
+        dest = run.root / name
+        if len(self.selected) == len(self.plan.segments) and stage in run.merged:
+            source = run.merged[stage]["path"]
+            try:
+                os.link(source, dest)
+            except OSError:
+                shutil.copy2(source, dest)
+        else:
+            compose_ranges(clips, dest, float(self.plan.frame_rate))
+        return dest
 
     def commit(self, run):
         if self.full:
-            self._validate_unselected()  # Detect files removed/replaced during sampling too.
+            self._validate_unselected(after_sampling=True)  # Detect files removed/replaced during sampling too.
         entries = {k: v for k, v in self.entries.items() if int(k) < len(self.plan.segments)}
         audio_flags = {}
+        stage_canvases = {}
         for index, row in run.entries.items():
             seg = self.plan.segments[index]
             record = {"identity": first_pass_cache_fingerprint(seg, self.plan),
@@ -142,8 +229,10 @@ class RollingStore:
                     record[stage] = {**row[stage], "path": path, "stamp": _stamp(path),
                                      "audio": audio_flags[path], "segment": seg.timeline_index + 1}
                     # A geometry-changing run has already padded the whole stage.
-                    for axis in ("width", "height"):
-                        record[stage][axis] = max(e[stage][axis] for e in run.entries.values() if e.get(stage))
+                    if stage not in stage_canvases:
+                        stage_clips = [entry[stage] for entry in run.entries.values() if entry.get(stage)]
+                        stage_canvases[stage] = _clip_canvas(stage_clips)
+                    record[stage]["width"], record[stage]["height"] = stage_canvases[stage]
             # Replacing first pass invalidates that slot's old final stage too.
             entries[str(index)] = record
         notes = []
@@ -154,25 +243,21 @@ class RollingStore:
                 clip = record.get(self.stage)
                 if not clip:
                     raise ValueError(f"滚动全部导出：第 {seg.timeline_index + 1} 段没有本轮要求的阶段，未混用一/二采。")
+                source = _output_path(clip["path"])
+                if source is None or source.suffix.lower() != ".mp4":
+                    raise ValueError(f"滚动全部导出：第 {seg.timeline_index + 1} 段视频必须位于 ComfyUI 输出目录内。")
+                clip = {**clip, "path": str(source)}
                 clips.append(clip)
                 rows.append({"segment": seg.timeline_index + 1, "index": seg.index,
                              "first_pass_seed": str(record["identity"]["seed"]), "identity": record["identity"],
                              "identity_origin": record.get("identity_origin", "generated"),
                              "reused": seg.index not in self.selected, "source": dict(clip),
-                             self.stage: {"start_frame": cursor, "frames": clip["frames"],
-                                          "width": max(c["width"] for c in clips), "height": max(c["height"] for c in clips)}})
+                             self.stage: {"start_frame": cursor, "frames": clip["frames"]}})
                 cursor += clip["frames"]
-            dest = run.root / ("timeline_first_pass.mp4" if self.stage == "first" else "timeline_final.mp4")
-            if len(self.selected) == len(self.plan.segments) and self.stage in run.merged:
-                import shutil
-                try:
-                    os.link(run.merged[self.stage]["path"], dest)
-                except OSError:
-                    shutil.copy2(run.merged[self.stage]["path"], dest)
-            else:
-                compose_ranges(clips, dest, float(self.plan.frame_rate))
+            width, height = _clip_canvas(clips)
+            dest = self._publish_full_stage(run, self.stage, clips)
             for row in rows:
-                row[self.stage].update(width=max(c["width"] for c in clips), height=max(c["height"] for c in clips))
+                row[self.stage].update(width=width, height=height)
             run.full_export = {"segments": rows, "frames": cursor,
                                "merged": {self.stage: {"path": str(dest), "complete": True}}}
             notes += [f"全部导出：新生成 {len(self.selected)} 段，复用 {len(rows) - len(self.selected)} 段，共 {cursor} 帧 → {dest}",
@@ -185,34 +270,27 @@ class RollingStore:
                 for seg in self.plan.segments:
                     clip = entries.get(str(seg.index), {}).get("first")
                     try:
-                        if not clip or _stamp(clip["path"]) != clip["stamp"]:
-                            raise ValueError("缺少或已变更")
+                        source = _output_path(clip["path"]) if clip else None
+                        if source is None or source.suffix.lower() != ".mp4" or _stamp(source) != clip["stamp"]:
+                            raise ValueError("缺少、已变更或不在 ComfyUI 输出目录内")
                         for key in ("start_frame", "frames", "width", "height"):
                             if type(clip[key]) is not int or clip[key] < (0 if key == "start_frame" else 1):
                                 raise ValueError("范围无效")
                     except (OSError, KeyError, TypeError, ValueError):
                         missing.append(str(seg.timeline_index + 1))
                     else:
-                        first_clips.append(clip)
+                        first_clips.append({**clip, "path": str(source)})
                 if missing:
                     reason = "一采全片缺少有效视频记录：第 " + "、".join(missing) + " 段；未重新生成这些段。"
                     run.full_export["unavailable"] = {"first": reason}
                     notes.append(reason)
                 else:
-                    first_dest = run.root / "timeline_first_pass.mp4"
-                    if len(self.selected) == len(self.plan.segments) and "first" in run.merged:
-                        import shutil
-                        try:
-                            os.link(run.merged["first"]["path"], first_dest)
-                        except OSError:
-                            shutil.copy2(run.merged["first"]["path"], first_dest)
-                    else:
-                        compose_ranges(first_clips, first_dest, float(self.plan.frame_rate))
+                    first_dest = self._publish_full_stage(run, "first", first_clips)
+                    width, height = _clip_canvas(first_clips)
                     position = 0
                     for row, clip in zip(rows, first_clips):
                         row["first"] = {"start_frame": position, "frames": clip["frames"],
-                                        "width": max(c["width"] for c in first_clips),
-                                        "height": max(c["height"] for c in first_clips)}
+                                        "width": width, "height": height}
                         position += clip["frames"]
                     run.full_export["merged"]["first"] = {"path": str(first_dest), "complete": True}
                     notes.append(f"一采完整对比视频（复用已保存结果）：{first_dest}")

@@ -1,4 +1,5 @@
 import { VideoResults, VIDEO_RESULT_STYLES } from "./cinestack_video_results.js";
+import { DRAFT_STYLES, FirstPassDrafts } from "./cinestack_first_pass_drafts.js";
 /** Director workbench: derived UI only; workflow values stay in timeline_data. */
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
@@ -6,19 +7,37 @@ import { getLocale, onLocaleChange } from "./minimax_i18n.js";
 import { createSegmentSeedControl, normalizeSegmentSeed, syncSegmentSeedControls } from "./minimax_segment_seed.js";
 import { syncFl2vFromShots } from "./minimax_fl2v.js";
 import { cacheStatusPayload, diffLabel, connectedRefineForDirector } from "./minimax_refine.js";
+import {
+    directorRunAvailability,
+    directorSubmissionSettings,
+    directorWidget,
+    directorWidgetValue,
+    recheckDirectorRunCache,
+    withDirectorSubmission,
+} from "./cinestack_director_preflight.js";
 
 const COPY = {
     zh: {
         fileVideo: "尚未提交：first_pass_video / final_video 文件视频端口已接线，但滚动生成未开启。请开启滚动生成；或保留普通模式，改接 IMAGE/AUDIO → CreateVideo → SaveVideo。",
-        enableRolling: "开启滚动生成", syncMismatch: "尚未提交：实际提交的滚动／执行方式与界面不一致。请保存工作流并重新载入，确认设置后再运行。",
+        legacyMediaWiring: "尚未提交：当前内存模式的画面或音频端口无法向这些节点供数据。请接滚动文件视频，或改用常规生成。",
+        legacyMediaWarning: "当前内存模式下，以下画面或音频接线会被跳过。",
+        missingRollingSave: "本轮可在「滚动视频」中查看文件。需要下游另存时，把本阶段的文件视频输出接到 SaveVideo。",
+        enableRolling: "开启滚动生成", syncMismatch: "尚未提交：实际提交的选段、seed、执行方式或导出设置与界面不一致。请核对后保存并重新载入工作流。",
         conflict: "尚未提交：滚动生成＋全部导出需要统一输出阶段。当前工作流按缓存自动选择一采或二采，请先选择本轮阶段。",
         chooseFirst: "改为仅一采", chooseSecond: "改为仅二采", inspect: "查看问题段", retry: "重新检查缓存",
-        actionNote: "这里只修改设置，不会自动开始生成；确认后点击“检查并运行”或顶部“运行”。",
-        runSummary: "本轮：{n} 段 · {memory} · {export}", rollingName: "滚动生成", diskName: "低内存落盘", normalName: "常规生成",
+        actionNote: "修正后，点击「运行当前画布」或顶部「运行」提交。",
+        runSummary: "当前画布：{n} 段 · {memory} · {export} · {stage}", rollingName: "滚动生成", diskName: "低内存落盘", normalName: "常规生成",
+        selectionSummary: "提交片段", more: "另有 {n} 段",
+        preflightBlocked: "尚未提交：请先处理以下连贯或导出问题。",
+        preflightReady: "连贯和导出预检查通过。",
+        preflightUnverified: "其余条件将在任务开始时核对。",
+        preflightIssue: "第 {segment} 段：检查连贯或导出缓存",
+        neighborRecovery: "请补齐缺失的邻段缓存，或按需要断开该侧连接线，再重新选段。",
+        exportRecovery: "请补齐未选段的同阶段视频，或切换到分段导出，保存本轮勾选段。",
         allExport: "全部导出", segmentExport: "分段导出", blockedTitle: "请先处理导演台设置",
         title: "分段工作台", count: "段", scope: "运行范围", all: "全部", selected: "勾选段", edit: "编辑",
         stage: "执行方式", legacy: "跟随工作流", first_pass: "仅一采", refine_only: "仅二采",
-        refresh: "检查缓存", queue: "检查并运行", queued: "已提交队列", submitting: "正在提交…",
+        refresh: "检查缓存", queue: "运行当前画布", queued: "已提交队列", submitting: "正在提交画布…",
         seed: "一采 seed", inherit: "留空继承全局", fixed: "本段固定", global: "继承全局", pin: "固定当前值",
         unknown: "待检查", checking: "正在检查…", matched: "一采元数据匹配", missing: "缺少一采缓存",
         mismatch: "一采失配", damaged: "缓存异常", final: "成片缓存存在", noFinal: "暂无成片缓存",
@@ -40,15 +59,25 @@ const COPY = {
     },
     en: {
         fileVideo: "Not submitted: file VIDEO outputs are connected but rolling generation is off. Enable rolling, or reconnect IMAGE/AUDIO through CreateVideo for standard mode.",
-        enableRolling: "Enable rolling", syncMismatch: "Not submitted: serialized execution/rolling settings differ from the editor. Save and reload the workflow, review settings, then run again.",
+        legacyMediaWiring: "Not submitted: the selected memory mode cannot feed these image or audio links. Connect a rolling file VIDEO output, or select Standard mode.",
+        legacyMediaWarning: "The selected memory mode skips these image or audio links.",
+        missingRollingSave: "Open Rolling videos to view this run's files. To save a downstream copy, connect this stage's file VIDEO output to SaveVideo.",
+        enableRolling: "Enable rolling", syncMismatch: "Not submitted: the submitted segments, seed, stage, or export settings differ from the editor. Review, save and reload the workflow.",
         conflict: "Not submitted: rolling generation with All export needs one output stage. The workflow currently chooses a stage per cache. Select first pass or second pass for this run.",
         chooseFirst: "Use first pass only", chooseSecond: "Use second pass only", inspect: "Show problem segments", retry: "Recheck cache",
-        actionNote: "These actions change settings only. Review them, then choose Check and run or the main Run button.",
-        runSummary: "This run: {n} segments · {memory} · {export}", rollingName: "Rolling", diskName: "Low RAM", normalName: "Standard",
+        actionNote: "After resolving the issue, choose Run current canvas or the main Run button.",
+        runSummary: "Current canvas: {n} segments · {memory} · {export} · {stage}", rollingName: "Rolling", diskName: "Low RAM", normalName: "Standard",
+        selectionSummary: "Segments in this run", more: "{n} more segments",
+        preflightBlocked: "Not submitted: resolve the following continuity or export issues.",
+        preflightReady: "Continuity and export checks passed.",
+        preflightUnverified: "Remaining checks run when the task starts.",
+        preflightIssue: "Segment {segment}: check the continuity or export cache",
+        neighborRecovery: "Restore the missing neighbor cache or disconnect that side, then review the selected segments.",
+        exportRecovery: "Restore the missing videos for this stage, or use Segment export to save the checked segments.",
         allExport: "All export", segmentExport: "Segment export", blockedTitle: "Review Director settings",
         title: "Segment workbench", count: "segments", scope: "Run scope", all: "All", selected: "Checked", edit: "Edit",
         stage: "Execution", legacy: "Follow graph", first_pass: "First pass only", refine_only: "Second pass only",
-        refresh: "Check cache", queue: "Check and run", queued: "Queued", submitting: "Submitting…",
+        refresh: "Check cache", queue: "Run current canvas", queued: "Queued", submitting: "Submitting canvas…",
         seed: "First-pass seed", inherit: "Inherit global", fixed: "Fixed", global: "Global", pin: "Fix current value",
         unknown: "Not checked", checking: "Checking…", matched: "First-pass metadata match", missing: "First-pass cache missing",
         mismatch: "First-pass mismatch", damaged: "Cache error", final: "Rendered cache exists", noFinal: "No rendered cache",
@@ -70,11 +99,15 @@ const COPY = {
     },
 };
 const label = (key) => COPY[getLocale() === "en" ? "en" : "zh"][key] || key;
-const widget = (node, name) => node?.widgets?.find((w) => w.name === name);
-const widgetValue = (node, name) => {
-    const value = widget(node, name)?.value;
-    return value && typeof value === "object" && "value" in value ? value.value : value;
-};
+const format = (key, values) => label(key).replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ""));
+
+function preflightDetail(issue) {
+    if (!issue || typeof issue !== "object") return "";
+    const message = getLocale() === "en" ? issue.message_en : issue.message;
+    if (message) return message;
+    const detail = format("preflightIssue", { segment: issue.segment || "—" });
+    return issue.neighbor ? `${detail} · #${issue.neighbor} ${issue.side || ""}`.trim() : detail;
+}
 
 export function overviewRows(editor) {
     return editor.isFl2vMode?.() ? (editor.timeline.shots || []) : (editor.timeline.segments || []);
@@ -82,12 +115,10 @@ export function overviewRows(editor) {
 
 export function effectiveSegmentSeed(row, node) {
     const fixed = normalizeSegmentSeed(row?.first_pass_seed);
-    return { value: fixed ?? String(widgetValue(node, "seed") ?? 0), fixed: fixed !== null };
+    return { value: fixed ?? String(directorWidgetValue(node, "seed") ?? 0), fixed: fixed !== null };
 }
 
-export const connectedOverviewRefine = connectedRefineForDirector;
-
-export const OVERVIEW_STYLES = VIDEO_RESULT_STYLES + `
+export const OVERVIEW_STYLES = VIDEO_RESULT_STYLES + DRAFT_STYLES + `
 .cstk-overview{--cs-bg:#171c1b;--cs-surface:#202724;--cs-border:#45534b;--cs-text:#e8eeea;--cs-muted:#b2bfb6;--cs-accent:#8ce0b2;--cs-warn:#f1c77c;--cs-error:#ffa5a5;color:var(--cs-text);background:var(--cs-bg);border:1px solid var(--cs-border);border-radius:12px;flex:0 0 auto;font:13px/1.5 ui-sans-serif,system-ui,sans-serif;min-width:0;overflow:hidden}
 .cstk-overview *{box-sizing:border-box}.cstk-overview summary{padding:10px 12px;cursor:pointer;display:flex;gap:12px;align-items:center;list-style:none}.cstk-overview summary::-webkit-details-marker{display:none}.cstk-overview .cs-chevron{width:16px;height:16px;transition:transform .18s ease;flex:none}.cstk-overview[open]>.cs-head .cs-chevron{transform:rotate(90deg)}
 .cstk-overview .cs-head b{font-size:14px}.cstk-overview .cs-count{color:var(--cs-muted);margin-left:auto;font-variant-numeric:tabular-nums}.cstk-overview .cs-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:0 12px 10px;border-bottom:1px solid var(--cs-border)}
@@ -95,6 +126,8 @@ export const OVERVIEW_STYLES = VIDEO_RESULT_STYLES + `
 .cstk-overview button{border:1px solid var(--cs-border);border-radius:6px;background:var(--cs-surface);color:var(--cs-text);padding:6px 10px;min-height:34px;font:inherit;cursor:pointer}.cstk-overview button:hover{background:#303c35}.cstk-overview button:active{background:#394a40}.cstk-overview .cs-queue{background:#254d39;color:#e9fff2;border-color:#75b892;margin-left:auto}.cstk-overview button:disabled{opacity:.5;cursor:not-allowed}
 .cstk-overview :is(button,input,select,summary):focus-visible{outline:2px solid var(--cs-accent);outline-offset:2px}.cstk-overview input[type=checkbox]{accent-color:var(--cs-accent);width:18px;height:18px;cursor:pointer}.cstk-overview ::selection{background:#3c6650;color:#fff}
 .cstk-overview .cs-run-summary{margin:0;padding:0 12px 10px;font-weight:600}
+.cstk-overview .cs-selected-summary,.cstk-overview .cs-preflight{margin:0;padding:0 12px 10px;color:var(--cs-muted);white-space:pre-line;overflow-wrap:anywhere}
+.cstk-overview .cs-preflight[data-tone=warn]{color:var(--cs-warn)}
 .cstk-overview .cs-mode{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px;background:var(--cs-surface)}
 .cstk-overview .cs-mode-buttons{display:flex;gap:6px;flex-wrap:wrap}
 .cstk-overview .cs-mode button{min-height:40px;padding:8px 14px;font-weight:600}
@@ -121,10 +154,28 @@ export class DirectorOverview {
     constructor(editor) {
         this.editor = editor; this.node = editor.node; this.rows = new Map(); this.seq = 0;
         this.data = null; this.busy = false; this.disposed = false; this.signature = "";
+        const view = this;
+        this.queuePreflight = {
+            get disposed() { return view.disposed; },
+            settings: () => directorSubmissionSettings(view.editor.timeline, view.editor.timelineWidget?.value, view.node),
+            signature: () => view.settingsSignature(),
+            checkCache: () => view.checkCache(),
+            prepare: () => view.prepareRun(),
+            reportIssue: (reason, details) => view.reportQueueIssue(reason, details),
+        };
         this.root = document.createElement("details"); this.root.open = true; this.root.className = "cstk-overview";
         this.root.innerHTML = `<style>${OVERVIEW_STYLES}</style><summary class="cs-head"><svg class="cs-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg><b></b><span class="cs-count"></span></summary><div class="cs-controls"><label class="cs-scope"><span></span><select><option value="all"></option><option value="selected"></option></select></label><button type="button" class="cs-refresh"></button></div><p class="cs-run-summary"></p><div class="cs-mode"><span></span><div class="cs-mode-buttons" role="group"><button type="button" data-mode="first_pass"></button><button type="button" data-mode="refine_only"></button><button type="button" data-mode="legacy"></button></div><button type="button" class="cs-queue"></button></div><p class="cs-hint"></p><div class="cs-recovery" hidden role="status" aria-live="polite"><p></p><div class="cs-recovery-actions"><button type="button" data-fix="rolling"></button><button type="button" data-fix="first_pass"></button><button type="button" data-fix="refine_only"></button><button type="button" data-fix="inspect"></button><button type="button" data-fix="retry"></button></div><small></small></div><div class="cs-list"></div><p class="cs-message" role="status" aria-live="polite"></p>`;
         this.scope = this.root.querySelector(".cs-scope select"); this.modeButtons = [...this.root.querySelectorAll("[data-mode]")];
         this.recovery = this.root.querySelector(".cs-recovery");
+        this.recoveryDetails = document.createElement("p");
+        this.recovery.querySelector("p").after(this.recoveryDetails);
+        this.selectionSummary = document.createElement("p");
+        this.selectionSummary.className = "cs-selected-summary";
+        this.root.querySelector(".cs-run-summary").after(this.selectionSummary);
+        this.preflightNotes = document.createElement("p");
+        this.preflightNotes.className = "cs-preflight";
+        this.preflightNotes.setAttribute("role", "status");
+        this.root.querySelector(".cs-hint").after(this.preflightNotes);
         this.list = this.root.querySelector(".cs-list"); this.message = this.root.querySelector(".cs-message");
         this.queue = this.root.querySelector(".cs-queue"); this.refresh = this.root.querySelector(".cs-refresh");
         const toolbar = editor.root.querySelector(".bd-toolbar-wrap"); toolbar?.after(this.root);
@@ -153,6 +204,7 @@ export class DirectorOverview {
         this.onExecuted = () => this.invalidate(400);
         api.addEventListener?.("executed", this.onExecuted);
         this.videoResults = new VideoResults(editor, this.root);
+        this.firstPassDrafts = new FirstPassDrafts(editor, this.root);
         this.update(); this.invalidate(250);
     }
 
@@ -162,9 +214,9 @@ export class DirectorOverview {
             return settings;
         });
         const names = ["seed", "steps", "cfg", "sampler", "scheduler", "shift_video", "shift_audio", "cache_name", "width", "height", "frame_rate", "task_type", "global_prompt", "total_frames", "ref_max_size"];
-        const refine = connectedOverviewRefine(this.node);
+        const refine = connectedRefineForDirector(this.node);
         return JSON.stringify([rows, this.editor.timeline.global, this.editor.timeline.output,
-            names.map((name) => widget(this.node, name)?.value), this.editor.timeline.runSelectEnabled,
+            names.map((name) => directorWidget(this.node, name)?.value), this.editor.timeline.runSelectEnabled,
             this.editor.timeline.runSelection, this.editor.timeline.executionMode,
             this.node.inputs?.map(({name, link}) => [name, link]), this.node.outputs?.map(({links}) => links), refine?.id,
             refine?.widgets?.map(({name, value}) => [name, value]), refine?.inputs?.map(({name, link}) => [name, link])],
@@ -174,13 +226,14 @@ export class DirectorOverview {
     invalidate(delay = 400) {
         if (this.disposed) return;
         this.seq++; this.data = null; this.checking = false;
-        this.queueNotice = ""; this.submitError = "";
+        this.queueNotice = ""; this.submitError = ""; this.queueIssue = null;
         this.updateStates(); clearTimeout(this.timer);
         this.timer = setTimeout(() => this.checkCache(), delay);
     }
 
     update() {
         if (this.disposed) return;
+        this.firstPassDrafts?.updateScope();
         this.root.querySelector(".cs-head b").textContent = label("title");
         this.root.querySelector(".cs-head").title = label("collapse");
         this.root.querySelector(".cs-scope span").textContent = label("scope");
@@ -191,12 +244,12 @@ export class DirectorOverview {
             button.textContent = label(button.dataset.mode);
             button.setAttribute("aria-pressed", String(button.dataset.mode === (this.editor.timeline.executionMode || "legacy")));
         }
-        this.scope.value = this.editor.timeline.runSelectEnabled && overviewRows(this.editor).length > 1 ? "selected" : "all";
+        const explicitSelection = Boolean(this.editor.timeline.runSelectEnabled);
+        this.scope.value = explicitSelection ? "selected" : "all";
         this.refresh.textContent = this.checking ? label("checking") : label("refresh");
-        this.queue.textContent = this.busy ? label("submitting") : label("queue");
         const rows = overviewRows(this.editor), present = new Set();
         this.root.querySelector(".cs-count").textContent = `${rows.length} ${label("count")} · ${rows.filter((_, i) => this.runEnabled(i)).length} ${label("selected")}`;
-        this.scope.disabled = rows.length < 2;
+        this.scope.disabled = !rows.length || (rows.length < 2 && !explicitSelection);
         rows.forEach((row, index) => {
             const key = `${row.id || "segment"}:${index}`; present.add(key);
             let view = this.rows.get(key);
@@ -204,7 +257,7 @@ export class DirectorOverview {
             view.row = row; view.index = index;
             view.root.dataset.selected = String(index === this.editor.selectedIndex);
             view.root.dataset.running = String(index === this.editor._runHighlightSeg);
-            view.check.checked = this.runEnabled(index); view.check.disabled = !this.editor.timeline.runSelectEnabled || rows.length < 2;
+            view.check.checked = this.runEnabled(index); view.check.disabled = !explicitSelection;
             view.check.setAttribute("aria-label", `${label("selected")} ${label("segment")} ${index + 1}`);
             view.title.textContent = `${label("segment")} ${index + 1}`; view.title.title = label("edit");
             const fps = Number(this.editor.getFrameRate?.() || this.editor.timeline.frameRate || 24);
@@ -219,7 +272,7 @@ export class DirectorOverview {
                 const effective = effectiveSegmentSeed(row, this.node);
                 view.source.textContent = `${label(effective.fixed ? "fixed" : "global")} · ${effective.value}`;
                 view.pin.hidden = effective.fixed || input.disabled;
-                const inherited = widgetValue(this.node, "seed");
+                const inherited = directorWidgetValue(this.node, "seed");
                 view.pin.disabled = typeof inherited === "number" && !Number.isSafeInteger(inherited);
                 view.pin.title = view.pin.disabled ? label("pinUnsafe") : "";
             } catch { view.source.textContent = label("invalidSeed"); view.pin.hidden = true; }
@@ -318,59 +371,101 @@ export class DirectorOverview {
     }
 
     updateAction() {
-        const mode = this.editor.timeline.executionMode || "legacy";
-        this.root.querySelector(".cs-hint").textContent = label(mode === "legacy" ? "legacyHint" : mode === "first_pass" ? "firstHint" : "refineHint");
-        let reason = "", ready = false;
-        const output = this.editor.timeline.output || {};
-        const refineNode = connectedOverviewRefine(this.node);
-        const confirm = widgetValue(refineNode, "confirm_first_pass");
-        this.stageConflict = mode === "legacy" && output.rollingGeneration === true
-            && output.exportMode !== "segments" && Boolean(refineNode)
-            && (confirm === true || confirm === 1 || String(confirm).toLowerCase() === "true");
+        const { timeline } = this.editor;
         const rows = overviewRows(this.editor);
-        if (!rows.length || !rows.some((_, i) => this.runEnabled(i))) reason = label("noSelection");
-        try { rows.forEach((row) => normalizeSegmentSeed(row.first_pass_seed)); } catch { reason = label("invalidSeed"); }
-        if (mode === "refine_only") {
-            const refine = connectedOverviewRefine(this.node);
-            if (!refine || !["refine", "upscale"].includes(widgetValue(refine, "mode"))
-                || refine.inputs?.find((i) => i.name === "sigmas")?.link == null) reason = label("noRefine");
-            else if (!this.data?.can_confirm_refine) reason = this.cacheError || label(!this.data ? "stale" : this.data.confirm_refine_reason === "refine_skipped" ? "skipped" : "blocked");
-            else ready = true;
+        const { mode, rolling, exportMode, selectedCount, stageConflict, fileVideoConflict,
+            wiringIssue, preflight, reason: localIssue, ready } =
+            directorRunAvailability({
+                node: this.node,
+                timeline,
+                rows,
+                runEnabled: (index) => this.runEnabled(index),
+                refine: connectedRefineForDirector(this.node),
+                cache: this.data,
+                canQueue: typeof app.queuePrompt === "function",
+            });
+        const issue = localIssue || (preflight?.status === "blocked" ? "preflightBlocked" : "");
+        const visibleIssue = this.queueIssue?.code || issue;
+        const cacheIssue = ["stale", "skipped", "blocked"].includes(issue);
+        const reason = (cacheIssue && this.cacheError) || (issue && label(issue));
+        const recoveryReason = this.queueIssue ? label(this.queueIssue.code) : reason;
+        const details = Array.isArray(preflight?.issues) ? preflight.issues.map(preflightDetail).filter(Boolean) : [];
+        const wiringDetails = wiringIssue?.details || [];
+        const notes = [];
+        if (wiringIssue && !wiringIssue.blocking) {
+            notes.push(label(wiringIssue.code === "legacyMediaWiring" ? "legacyMediaWarning" : wiringIssue.code), ...wiringDetails);
         }
-        if (this.stageConflict && !reason) reason = label("conflict");
-        const links = this.node.graph?.links;
-        const values = links instanceof Map ? [...links.values()] : Object.values(links || {});
-        this.fileVideoConflict = output.rollingGeneration !== true && values.some(link => {
-            const origin = link.origin_id ?? link[1], slot = link.origin_slot ?? link[2];
-            const targetId = link.target_id ?? link[3];
-            const target = this.node.graph?.getNodeById?.(targetId)
-                || this.node.graph?._nodes?.find(n => String(n.id) === String(targetId));
-            return String(origin) === String(this.node.id) && [8, 9].includes(slot)
-                && target && (target.mode == null || target.mode === 0);
+        if (preflight?.status === "ready") notes.push(label("preflightReady"));
+        if (preflight?.status === "unverified") notes.push(label("preflightUnverified"), ...details);
+        this.preflightNotes.hidden = !notes.length;
+        this.preflightNotes.dataset.tone = wiringIssue || preflight?.status === "unverified" ? "warn" : "muted";
+        this.preflightNotes.textContent = notes.join("\n");
+        this.stageConflict = stageConflict;
+        this.fileVideoConflict = fileVideoConflict;
+        this.root.querySelector(".cs-hint").textContent = label(mode === "legacy" ? "legacyHint" : mode === "first_pass" ? "firstHint" : "refineHint");
+        this.root.querySelector(".cs-run-summary").textContent = format("runSummary", {
+            n: selectedCount,
+            memory: label(rolling ? "rollingName" : timeline.output?.lowMemoryMode ? "diskName" : "normalName"),
+            export: label(exportMode === "segments" ? "segmentExport" : "allExport"),
+            stage: label(mode),
         });
-        if (this.fileVideoConflict) reason = label("fileVideo");
-        if (typeof app.queuePrompt !== "function") reason = label("noQueue");
-        this.root.querySelector(".cs-run-summary").textContent = label("runSummary")
-            .replace("{n}", rows.filter((_, i) => this.runEnabled(i)).length)
-            .replace("{memory}", label(output.rollingGeneration ? "rollingName" : output.lowMemoryMode ? "diskName" : "normalName"))
-            .replace("{export}", label(output.exportMode === "segments" ? "segmentExport" : "allExport"));
-        this.recovery.hidden = !reason;
-        this.recovery.querySelector("p").textContent = reason;
-        this.recovery.querySelector("small").textContent = label("actionNote");
+        this.paintSelectionSummary(rows, selectedCount);
+        this.recovery.hidden = !recoveryReason;
+        this.recovery.querySelector("p").textContent = recoveryReason;
+        const blockingDetails = [
+            ...(wiringIssue?.blocking ? wiringDetails : []),
+            ...(preflight?.status === "blocked" ? details : []),
+            ...(this.queueIssue?.details || []),
+        ];
+        this.recoveryDetails.hidden = !blockingDetails.length;
+        this.recoveryDetails.textContent = [...new Set(blockingDetails)].join("\n");
+        const issues = preflight?.status === "blocked" && Array.isArray(preflight.issues) ? preflight.issues : [];
+        const recovery = [];
+        if (issues.some((item) => item.code === "neighbor_missing")) recovery.push(label("neighborRecovery"));
+        if (issues.some((item) => ["rolling_stage_missing", "rolling_stage_mismatch", "rolling_index_invalid"].includes(item.code))) {
+            recovery.push(label("exportRecovery"));
+        }
+        this.recovery.querySelector("small").textContent = [...recovery, label("actionNote")].join(" ");
         const fixes = {rolling: "enableRolling", first_pass: "chooseFirst", refine_only: "chooseSecond", inspect: "inspect", retry: "retry"};
         for (const button of this.recovery.querySelectorAll("[data-fix]")) {
             const fix = button.dataset.fix;
             button.textContent = label(fixes[fix]);
-            button.hidden = this.fileVideoConflict ? fix !== "rolling" : fix === "rolling" ? true : this.stageConflict ? !["first_pass", "refine_only"].includes(fix)
+            button.hidden = visibleIssue === "fileVideo" ? fix !== "rolling" : fix === "rolling" ? true : visibleIssue === "conflict" ? !["first_pass", "refine_only"].includes(fix)
+                : visibleIssue === "preflightBlocked" || visibleIssue === "legacyMediaWiring" ? !["inspect", "retry"].includes(fix)
                 : mode === "refine_only" ? fix === "refine_only" : fix !== "inspect";
         }
         this.blockReason = reason;
         this.queue.disabled = this.busy || Boolean(reason);
+        this.queue.textContent = this.busy ? label("submitting") : label("queue");
         this.message.dataset.tone = this.cacheError || this.submitError ? "error" : ready || this.queueNotice ? "ok" : "muted";
-        this.message.textContent = (reason ? "" : this.submitError) || this.cacheError || this.queueNotice || (ready ? label("ready") : label("scopeHint"));
+        this.message.textContent = (recoveryReason ? "" : this.submitError) || this.cacheError || this.queueNotice || (ready ? label("ready") : label("scopeHint"));
         if (this.editor.timeline.output?.rollingGeneration === true) this.message.textContent += ` ${label(this.editor.timeline.output?.exportMode === "segments" ? "rolling" : "rollingAll")}`;
         else if (this.editor.timeline.output?.lowMemoryMode === true) this.message.textContent += ` ${label("lowMemory")}`;
         this.queue.title = reason || label("scopeHint");
+    }
+
+    paintSelectionSummary(rows, selectedCount) {
+        const show = Boolean(this.editor.timeline.runSelectEnabled) && selectedCount > 0;
+        this.selectionSummary.hidden = !show;
+        if (!show) return;
+        const parts = [];
+        const globalSeedLinked = this.node.inputs?.some((input) => input.name === "seed" && input.link != null);
+        for (const [index, row] of rows.entries()) {
+            if (!this.runEnabled(index)) continue;
+            const name = String(row.title || row.name || "").trim().slice(0, 40);
+            let seed = label("linked");
+            if (!row.externalSeedLinked) {
+                try {
+                    const effective = effectiveSegmentSeed(row, this.node);
+                    if (effective.fixed || !globalSeedLinked) seed = `seed ${effective.value}`;
+                }
+                catch { seed = label("invalidSeed"); }
+            }
+            parts.push([`#${index + 1}`, name, seed].filter(Boolean).join(" · "));
+            if (parts.length === 3) break;
+        }
+        if (selectedCount > parts.length) parts.push(format("more", { n: selectedCount - parts.length }));
+        this.selectionSummary.textContent = `${label("selectionSummary")} · ${parts.join(" / ")}`;
     }
 
     setMode(mode) {
@@ -381,7 +476,9 @@ export class DirectorOverview {
 
     showProblems() {
         for (const view of this.rows.values()) if (this.runEnabled(view.index) && !view.diff.hidden) view.diff.open = true;
-        const problem = [...this.rows.values()].find(v => this.runEnabled(v.index) && !v.diff.hidden);
+        const segment = Number(this.data?.submit_preflight?.issues?.[0]?.segment);
+        const problem = [...this.rows.values()].find((view) => view.index + 1 === segment)
+            || [...this.rows.values()].find(v => this.runEnabled(v.index) && !v.diff.hidden);
         (problem?.root || this.list).scrollIntoView({block: "nearest"});
     }
 
@@ -393,12 +490,27 @@ export class DirectorOverview {
         target?.focus({preventScroll: true});
     }
 
+    reportQueueIssue(issue, details = []) {
+        this.submitError = label(issue);
+        if (["syncMismatch", "fileVideo", "legacyMediaWiring"].includes(issue)) {
+            this.queueIssue = { code: issue, details };
+        }
+        this.updateAction();
+        this.revealProblem();
+    }
+
     async prepareRun() {
+        if (this.queueIssue) this.submitError = "";
+        this.queueIssue = null;
         this.editor.flushTimelineSync(); this.update();
         const signature = this.settingsSignature();
-        if (this.editor.timeline.executionMode === "refine_only") {
-            const accepted = await this.checkCache();
-            if (!accepted || signature !== this.settingsSignature() || this.disposed) {
+        const { executionMode, output, runSelectEnabled } = this.editor.timeline;
+        const strictRefine = executionMode === "refine_only";
+        const partial = runSelectEnabled && overviewRows(this.editor).some((_, index) => !this.runEnabled(index));
+        const rollingAll = output?.rollingGeneration === true && output.exportMode !== "segments";
+        if (strictRefine || (partial && (executionMode === "first_pass" || rollingAll))) {
+            const checked = await recheckDirectorRunCache(this.queuePreflight, signature);
+            if (!checked && (strictRefine || this.disposed || signature !== this.settingsSignature())) {
                 this.submitError = this.cacheError || label("changed"); this.updateAction();
                 this.revealProblem(); return false;
             }
@@ -408,14 +520,14 @@ export class DirectorOverview {
         return true;
     }
 
-    runEnabled(index) { return overviewRows(this.editor).length < 2 || this.editor.isSegmentRunEnabled(index); }
+    runEnabled(index) { return !this.editor.timeline.runSelectEnabled || this.editor.isSegmentRunEnabled(index); }
 
     async checkCache() {
         if (this.disposed) return false;
         clearTimeout(this.timer); const seq = ++this.seq; this.checking = true; this.data = null; this.cacheError = ""; this.update();
         const signature = this.settingsSignature();
         try {
-            const payload = cacheStatusPayload(this.node, connectedOverviewRefine(this.node));
+            const payload = cacheStatusPayload(this.node, connectedRefineForDirector(this.node));
             const response = await api.fetchApi("/cinestack/h3/first_pass_cache_status", {
                 method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
             });
@@ -432,118 +544,24 @@ export class DirectorOverview {
         if (this.busy || this.disposed) return;
         this.updateAction();
         if (this.blockReason) return;
+        this.queueIssue = null;
         this.busy = true; this.submitError = ""; this.queueNotice = ""; this.update();
-        const signature = this.settingsSignature();
         try {
-            if (this.editor.timeline.executionMode === "refine_only") {
-                const accepted = await this.checkCache(); this.updateAction();
-                if (!accepted || this.blockReason || signature !== this.settingsSignature() || this.disposed) {
-                    this.submitError = label("changed"); return;
-                }
-            }
-            this.editor.flushTimelineSync();
-            const result = await app.queuePrompt(0, 1);
-            if (result === false) this.submitError = label("notConfirmed");
+            let prepared = true;
+            const result = app.queuePrompt._cineStackPatched ? await app.queuePrompt(0, 1)
+                : await withDirectorSubmission(app, async () => {
+                    prepared = await this.prepareRun();
+                    return prepared ? app.queuePrompt(0, 1) : false;
+                });
+            if (!prepared) return;
+            if (result === false) this.submitError ||= label("notConfirmed");
             else this.queueNotice = label("queued");
         }
         catch (error) { this.submitError = String(error.message || error); }
-        finally { this.busy = false; this.queue.textContent = label("queue"); this.updateAction(); }
+        finally { this.busy = false; this.updateAction(); }
     }
 
-    dispose() { this.videoResults?.dispose(); this.disposed = true; this.seq++; clearTimeout(this.timer); this.unsub?.(); api.removeEventListener?.("executed", this.onExecuted); this.root.remove(); }
+    dispose() { this.videoResults?.dispose(); this.firstPassDrafts?.dispose(); this.disposed = true; this.seq++; clearTimeout(this.timer); this.unsub?.(); api.removeEventListener?.("executed", this.onExecuted); this.root.remove(); }
 }
 
 export function mountDirectorOverview(editor) { return new DirectorOverview(editor); }
-
-
-// Remember output definitions so unused Directors do not block unrelated work.
-const outputNodeTypes = new Set();
-export function rememberQueueNodeDefinition(definition) {
-    if (definition?.output_node === true) outputNodeTypes.add(definition.name);
-}
-
-export async function preflightDirectorQueue(args = []) {
-    const graph = app.rootGraph || app.graph || app.canvas?.graph;
-    let candidates = (graph?._nodes || graph?.nodes || [])
-        .filter(node => node.mode == null || node.mode === 0)
-        .map(node => node._cineStackEditor?.overview).filter(view => view && !view.disposed);
-    if (!candidates.length) return true;
-    const signatures = new Map(candidates.map(view => [view, view.settingsSignature()]));
-    if (typeof app.graphToPrompt === "function") {
-        let prompt;
-        try { prompt = await app.graphToPrompt(graph); }
-        catch { return true; } // Let the host display its own serialization error.
-        const output = prompt?.output || {};
-        const options = args[2];
-        const targets = Array.isArray(options) ? options : options?.queueNodeIds;
-        const roots = targets?.length ? targets.map(String)
-            : Object.keys(output).filter(id => outputNodeTypes.has(output[id].class_type));
-        let active = new Set(Object.keys(output));
-        if (roots.length || outputNodeTypes.size) {
-            active = new Set();
-            const visit = id => {
-                if (active.has(id) || !output[id]) return;
-                active.add(id);
-                for (const value of Object.values(output[id].inputs || {})) {
-                    if (Array.isArray(value) && value.length === 2 && typeof value[1] === "number") visit(String(value[0]));
-                }
-            };
-            roots.forEach(visit);
-        }
-        candidates = candidates.filter(view => active.has(String(view.node.id)));
-        for (const view of candidates) {
-            const id = String(view.node.id);
-            let submitted;
-            try { submitted = JSON.parse(output[id].inputs.timeline_data); } catch { submitted = null; }
-            const expected = view.editor.timeline;
-            let reason = "";
-            if (!submitted || (submitted.executionMode || "legacy") !== (expected.executionMode || "legacy")
-                || (submitted.output?.rollingGeneration === true) !== (expected.output?.rollingGeneration === true)
-                || (submitted.output?.exportMode || "all") !== (expected.output?.exportMode || "all")) {
-                reason = label("syncMismatch");
-            } else if (submitted.output?.rollingGeneration !== true && [...active].some(target =>
-                Object.values(output[target]?.inputs || {}).some(value => Array.isArray(value)
-                    && value.length === 2 && String(value[0]) === id && [8, 9].includes(value[1])))) {
-                reason = label("fileVideo");
-            }
-            if (reason) {
-                view.submitError = reason; view.updateAction();
-                view.recovery.hidden = false; view.recovery.querySelector("p").textContent = reason;
-                const rollingButton = view.recovery.querySelector('[data-fix="rolling"]');
-                rollingButton.hidden = reason !== label("fileVideo");
-                view.revealProblem(); return false;
-            }
-        }
-    }
-    for (const view of candidates) {
-        if (view.settingsSignature() !== signatures.get(view)) {
-            view.submitError = label("changed"); view.updateAction(); view.revealProblem(); return false;
-        }
-        if (!await view.prepareRun()) return false;
-    }
-    // An earlier Director can change while a later one's cache is being checked.
-    for (const view of candidates) {
-        if (view.disposed || graph !== (app.rootGraph || app.graph || app.canvas?.graph)
-            || view.settingsSignature() !== signatures.get(view)) {
-            view.submitError = label("changed"); view.updateAction(); view.revealProblem(); return false;
-        }
-    }
-    return true;
-}
-
-export function installDirectorQueueGuard(flushDirectors, clearRunStatus) {
-    if (!app.queuePrompt || app.queuePrompt._cineStackPatched) return;
-    const original = app.queuePrompt;
-    let checking = false;
-    app.queuePrompt = async function (...args) {
-        if (checking) return false;
-        checking = true;
-        try {
-            flushDirectors();
-            if (!await preflightDirectorQueue(args)) return false;
-            clearRunStatus();
-            return await original.apply(this, args);
-        } finally { checking = false; }
-    };
-    app.queuePrompt._cineStackPatched = true;
-}

@@ -3,6 +3,7 @@ import importlib
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -233,6 +234,17 @@ class RollingFullExportTests(unittest.TestCase):
             self.execute(plan, _decode_av_latent=decode)
         self.assertEqual(self.index().read_bytes(), before)
         self.assertEqual(self.manifest(plan)["status"], "interrupted")
+
+    def test_outside_legacy_manifest_refused_before_read(self):
+        plan = self.build((100, 200, 300), selected={1})
+        with tempfile.TemporaryDirectory() as outside:
+            manifest = Path(outside) / "manifest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            plan.raw["output"]["rollingBaseManifest"] = str(manifest)
+            with mock.patch.object(store_module, "_read") as read:
+                with self.assertRaisesRegex(ValueError, "manifest 必须位于 ComfyUI 输出目录内"):
+                    store_module.RollingStore(plan, "fixture")
+            read.assert_not_called()
 
     def test_incomplete_legacy_manifest_refused_without_sampling(self):
         base = self.runner.build()

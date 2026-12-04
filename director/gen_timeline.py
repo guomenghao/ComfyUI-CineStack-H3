@@ -11,6 +11,7 @@ from ..lib.image_prep import (
     assert_cineStack_canvas,
     cat_frames_variable_size,
     fit_canvas,
+    fit_source_image,
     fit_video_long_edge,
     resolve_output_dimensions,
 )
@@ -214,7 +215,7 @@ def _load_fl2v_segment_refs(
     ref_max_size: int,
 ):
     """Build SegmentRef 0/1 from mixed-timeline fl2v start/end images."""
-    from .fl2v_timeline import _fit_image, _unify_fl2v_pair_canvas
+    from .fl2v_timeline import _unify_fl2v_pair_canvas
     from .plan import SegmentRef
 
     start_raw = _fl2v_image_raw(seg_data, 0)
@@ -222,7 +223,7 @@ def _load_fl2v_segment_refs(
     start_img = None
     end_img = None
     if start_raw:
-        start_img = _fit_image(
+        start_img = fit_source_image(
             _load_gen_image_tensor(start_raw),
             width=width,
             height=height,
@@ -230,7 +231,7 @@ def _load_fl2v_segment_refs(
             ref_max_size=ref_max_size,
         )
     if end_raw:
-        end_img = _fit_image(
+        end_img = fit_source_image(
             _load_gen_image_tensor(end_raw),
             width=width,
             height=height,
@@ -244,23 +245,6 @@ def _load_fl2v_segment_refs(
     if end_img is not None:
         refs.append(SegmentRef(index=1, tensor=end_img[:1].clone()))
     return refs
-
-
-def _build_i2v_source_clip(
-    img: torch.Tensor,
-    _frame_count: int,
-    *,
-    width: int,
-    height: int,
-    output_mode: str,
-    ref_max_size: int,
-) -> torch.Tensor:
-    """Use the source image as a one-frame source-video context."""
-    if img.ndim == 3:
-        img = img.unsqueeze(0)
-    if output_mode == "fixed":
-        return fit_canvas(img, width, height)
-    return fit_video_long_edge(img, ref_max_size)
 
 
 def _resolve_gen_image_source_dims(
@@ -312,9 +296,8 @@ def _build_gen_source_clips(
             )
         img = _load_gen_image_tensor(ref)
         if task_key == "i2v":
-            clip = _build_i2v_source_clip(
+            clip = fit_source_image(
                 img,
-                frame_count,
                 width=width,
                 height=height,
                 output_mode=output_mode,
@@ -332,35 +315,6 @@ def _build_gen_source_clips(
             return []
         raise ValueError("Generation timeline has no frames.")
     return chunks
-
-
-def _build_gen_source_video(
-    ranges: list[tuple[int, int, dict]],
-    *,
-    task_key: str,
-    submode: str,
-    edit_mode: str,
-    global_block: dict,
-    height: int,
-    width: int,
-    output_mode: str,
-    ref_max_size: int,
-) -> torch.Tensor:
-    if submode == "gen_blank":
-        return torch.full((max(1, len(ranges)), 16, 16, 3), 0.5, dtype=torch.float32)
-    return cat_frames_variable_size(
-        _build_gen_source_clips(
-            ranges,
-            task_key=task_key,
-            submode=submode,
-            edit_mode=edit_mode,
-            global_block=global_block,
-            height=height,
-            width=width,
-            output_mode=output_mode,
-            ref_max_size=ref_max_size,
-        )
-    )
 
 
 def build_gen_director_plan(
@@ -664,9 +618,8 @@ def build_gen_director_plan(
                 )
                 if img_ref:
                     img = _load_gen_image_tensor(img_ref)
-                    seg_source = _build_i2v_source_clip(
+                    seg_source = fit_source_image(
                         img,
-                        max(1, int(end) - int(start)),
                         width=out_w,
                         height=out_h,
                         output_mode=out_mode,

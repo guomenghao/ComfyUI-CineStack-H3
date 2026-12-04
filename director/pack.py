@@ -20,12 +20,13 @@ import time
 import uuid
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import folder_paths
 from aiohttp import web
 
+from ..lib.managed_paths import resolve_under_root
 from ..lib.task_prompts import resolve_task_key, task_type_option_label, TASK_PROMPT_BY_KEY
 
 log = logging.getLogger("ComfyUI-CineStack-H3.director.pack")
@@ -196,34 +197,36 @@ def resolve_media_path(
     *,
     subfolder: str = "",
     type_name: str = "input",
+    allowed_extensions: set[str] | None = None,
 ) -> Path | None:
     raw = str(rel or "").replace("\\", "/").strip()
     if not raw:
         return None
-    sub = str(subfolder or "").replace("\\", "/").strip().strip("/")
-    if sub and "/" not in raw and not raw.startswith(sub + "/"):
-        raw = f"{sub}/{raw}"
-    type_name = str(type_name or "input").strip() or "input"
-    candidates: list[Path] = []
-    for kind, base in _media_bases():
-        if kind == type_name or not type_name:
-            candidates.append(base / raw.replace("/", os.sep))
-    for _kind, base in _media_bases():
-        p = base / raw.replace("/", os.sep)
-        if p not in candidates:
-            candidates.append(p)
-        candidates.append(base / Path(raw).name)
-    seen: set[str] = set()
-    for path in candidates:
-        key = str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            if path.is_file():
-                return path
-        except OSError:
-            continue
+    requested = Path(raw)
+    if not requested.is_absolute() and (PureWindowsPath(raw).drive or ".." in requested.parts):
+        return None
+    sub = str(subfolder or "").replace("\\", "/").strip()
+    if sub and "/" not in raw:
+        subpath = Path(sub)
+        if subpath.is_absolute() or PureWindowsPath(sub).drive or ".." in subpath.parts:
+            return None
+        requested = subpath / requested
+
+    extensions = MEDIA_EXTS if allowed_extensions is None else allowed_extensions
+    if requested.suffix.lower() not in extensions:
+        return None
+    kind = str(type_name or "input").strip() or "input"
+    bases = _media_bases()
+    preferred = [base for name, base in bases if name == kind]
+    candidates = [(base / requested, base) for base in preferred]
+    for _name, base in bases:
+        candidates.append((base / requested, base))
+        if not requested.is_absolute():
+            candidates.append((base / requested.name, base))
+    for candidate, base in dict.fromkeys(candidates):
+        path = resolve_under_root(candidate, base)
+        if path is not None and path.suffix.lower() in extensions and path.is_file():
+            return path
     return None
 
 
@@ -969,8 +972,8 @@ def _collect_missing_media(obj: Any, dest: Path, rel_prefix: str, missing: list[
             inner = rel
         else:
             continue
-        path = dest / inner.replace("/", os.sep)
-        if path.is_file():
+        path = resolve_under_root(dest / inner.replace("/", os.sep), dest)
+        if path is not None and path.is_file():
             continue
         missing.append(rel)
         for key in keys:
@@ -1047,7 +1050,10 @@ def import_extracted_pack(extracted: Path) -> dict[str, Any]:
 
     pack_id = uuid.uuid4().hex[:12]
     rel_prefix = f"minimax_director_packs/{pack_id}"
-    dest = _input_dir() / "minimax_director_packs" / pack_id
+    input_dir = _input_dir()
+    dest = resolve_under_root(input_dir / "minimax_director_packs" / pack_id, input_dir)
+    if dest is None:
+        raise ValueError("Pack import directory must be inside ComfyUI input.")
     _copy_tree_media(extracted, dest)
     _prefix_pack_paths(timeline, rel_prefix)
     missing: list[str] = []
@@ -1074,7 +1080,7 @@ def import_extracted_pack(extracted: Path) -> dict[str, Any]:
 
 
 def _resolve_uploaded_zip(name: str, subfolder: str = "", type_name: str = "input") -> Path:
-    path = resolve_media_path(name, subfolder=subfolder, type_name=type_name)
+    path = resolve_media_path(name, subfolder=subfolder, type_name=type_name, allowed_extensions={".zip"})
     if path is None or not path.is_file():
         raise ValueError("Uploaded pack zip was not found.")
     if path.suffix.lower() not in {".zip"}:
@@ -1131,8 +1137,9 @@ async def minimax_download_pack(request):
     filename = str(request.query.get("filename") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9]+\.mmxpack\.zip", filename):
         return web.Response(status=400, text="Invalid pack filename.")
-    path = _pack_export_root() / filename
-    if not path.is_file():
+    root = _pack_export_root()
+    path = resolve_under_root(root / filename, root)
+    if path is None or not path.is_file():
         return web.Response(status=404, text="Pack not found.")
     download_name = str(request.query.get("download") or filename)
     download_name = re.sub(r"[^A-Za-z0-9._-]+", "_", download_name) or filename

@@ -19,7 +19,7 @@ from typing import Any
 
 import torch
 
-from ..lib.image_prep import assert_cineStack_canvas, fit_canvas, fit_video_long_edge, resolve_output_dimensions
+from ..lib.image_prep import assert_cineStack_canvas, fit_canvas, fit_source_image, resolve_output_dimensions
 from ..lib.task_prompts import resolve_task_key, task_type_option_label, TASK_PROMPT_BY_KEY
 
 from .segment_seed import seed_from_row
@@ -261,21 +261,6 @@ def _load_image_ref(ref: dict) -> torch.Tensor:
     from .gen_timeline import _load_gen_image_tensor
 
     return _load_gen_image_tensor(ref)
-
-
-def _fit_image(
-    img: torch.Tensor,
-    *,
-    width: int,
-    height: int,
-    output_mode: str,
-    ref_max_size: int,
-) -> torch.Tensor:
-    if img.ndim == 3:
-        img = img.unsqueeze(0)
-    if output_mode == "fixed":
-        return fit_canvas(img, width, height)
-    return fit_video_long_edge(img, ref_max_size)
 
 
 def _build_fl2v_endpoint_source(
@@ -642,7 +627,7 @@ def build_fl2v_director_plan(
                 "imageFile": start_kf.get("imageFile") or "",
                 "imageB64": start_kf.get("imageB64") or "",
             }
-            start_img = _fit_image(
+            start_img = fit_source_image(
                 _load_image_ref(start_ref),
                 width=out_w,
                 height=out_h,
@@ -656,7 +641,7 @@ def build_fl2v_director_plan(
                 "imageFile": end_kf.get("imageFile") or "",
                 "imageB64": end_kf.get("imageB64") or "",
             }
-            end_img = _fit_image(
+            end_img = fit_source_image(
                 _load_image_ref(end_ref),
                 width=out_w,
                 height=out_h,

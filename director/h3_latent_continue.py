@@ -542,19 +542,14 @@ def uninstall_continue_prefix_remask(model) -> None:
     if model is None:
         return
     state = getattr(model, "_director_continue_remask", None)
-    if state is not None:
-        try:
-            state.current_video_mask = None
-            state.current_audio_mask = None
-        except Exception:
-            pass
-        try:
-            delattr(model, "_director_continue_remask")
-        except Exception:
-            pass
+    if state is None:
+        return
+    state.current_video_mask = None
+    state.current_audio_mask = None
+    delattr(model, "_director_continue_remask")
     try:
         options = getattr(model, "model_options", None)
-        if isinstance(options, dict):
+        if isinstance(options, dict) and options.get("denoise_mask_function") == state.denoise_mask_function:
             options.pop("denoise_mask_function", None)
     except Exception:
         pass

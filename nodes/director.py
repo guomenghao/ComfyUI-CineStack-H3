@@ -233,7 +233,7 @@ class CineStackH3Director:
         return True
 
     @classmethod
-    def IS_CHANGED(cls, unique_id=None, cache_name=None, prompt=None, **kwargs):
+    def IS_CHANGED(cls, unique_id=None, cache_name=None, prompt=None, timeline_data=None, **kwargs):
         # Do not return NaN: that would re-run every Director queue even when
         # confirm_first_pass is off. Linked Refine is None here, so fingerprint
         # the .pre cache files that only the confirmation hold writes.
@@ -245,11 +245,16 @@ class CineStackH3Director:
 
         # Must resolve the same directory the executor will read/write, otherwise
         # the confirm-first-pass hold never sees its own written .pre cache.
-        signature = first_pass_cache_disk_signature(
-            resolve_segment_cache_key(cache_name, unique_id)
-        )
+        cache_key = resolve_segment_cache_key(cache_name, unique_id)
         from ..director.video_delivery import file_video_consumers
         consumers = file_video_consumers(prompt, unique_id)
+        if timeline_data is not None:
+            from ..director.first_pass_drafts import draft_cache_signature, parse_draft_intent
+
+            intent = parse_draft_intent(timeline_data)
+            if intent is not None:
+                return (draft_cache_signature(cache_key, intent), consumers)
+        signature = first_pass_cache_disk_signature(cache_key)
         # Reconnecting a previously blocked VIDEO output must run the guard,
         # even when the Director's inputs and first-pass disk cache are unchanged.
         return (signature, consumers) if consumers else signature
@@ -348,6 +353,11 @@ class CineStackH3Director:
         )
         codec = str(cache_frames_codec or "raw").strip().lower()
         plan.cache_frames_codec = "ffv1" if codec == "ffv1" else "raw"
+        from ..director.first_pass_drafts import parse_draft_intent
+        if parse_draft_intent(timeline_data) is not None:
+            plan._draft_timeline = timeline_data
+            plan._draft_prompt = prompt
+            plan._draft_node_id = unique_id
 
         try:
             combined, segment_outputs, segment_audios, report, export_frame_counts, pre_combined, pre_segments, held_for_confirmation, pre_face_combined, pre_face_segments = (

@@ -12,6 +12,7 @@ import os
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -20,6 +21,7 @@ from PIL import Image
 import folder_paths
 
 from ..lib.audio_io import load_reference_audio
+from ..lib.managed_paths import resolve_under_root
 from ..lib.ref_audios import MAX_REFERENCE_AUDIOS, ref_audios_dict
 from ..lib.ref_images import MAX_REFERENCE_IMAGES, REF_IMAGE_KEY_PREFIX
 from ..lib.ref_videos import MAX_REFERENCE_VIDEOS, ref_videos_dict
@@ -370,8 +372,10 @@ def _decode_image_b64(b64_str: str) -> torch.Tensor:
 def load_reference_tensor(ref: dict) -> torch.Tensor | None:
     if ref.get("imageFile"):
         rel = str(ref["imageFile"]).replace("\\", "/")
-        file_path = os.path.join(folder_paths.get_input_directory(), rel.replace("/", os.sep))
-        if os.path.exists(file_path):
+        root = Path(folder_paths.get_input_directory())
+        path = resolve_under_root(root / rel, root)
+        if path is not None and path.is_file():
+            file_path = str(path)
             key = _ref_image_cache_key(file_path)
             cached = _ref_image_cache_get(key) if key else None
             if cached is not None:
@@ -439,8 +443,9 @@ def _reference_audio_file(item: dict) -> tuple[str, str]:
     located = rel
     if sub and not located.startswith(sub + "/"):
         located = f"{sub}/{located}"
-    file_path = os.path.join(folder_paths.get_input_directory(), located.replace("/", os.sep))
-    return rel, file_path
+    root = Path(folder_paths.get_input_directory())
+    path = resolve_under_root(root / located, root)
+    return rel, str(path) if path is not None else ""
 
 
 def load_reference_audio_item(item: dict) -> dict | None:

@@ -2,6 +2,7 @@
 /** Multi prompt-group UI for t2i / i2i / r2i / t2v / i2v / r2v (prompt batch mode). */
 
 import { api } from "../../scripts/api.js";
+import { uploadInputChunks } from "./cinestack_media_upload.js";
 import { createLoraSection } from "./minimax_segment_loras.js";
 import {
     DEFAULT_ASPECT_RATIO,
@@ -9,20 +10,17 @@ import {
     defaultDurationSec,
     defaultFrameCount,
     durationToClampedMiniMaxFrames,
-    durationToMiniMaxFrames,
     framesToDurationSec,
     imageBatchVariant,
     isContinuityMasterEnabled,
     isSegmentContinuityFromPrev,
     isVideoBatchTask,
-    MAX_GEN_FRAMES,
     MAX_REFERENCE_AUDIOS,
     MAX_REFERENCE_IMAGES,
     MAX_REFERENCE_VIDEOS,
     maxDurationSec,
     MINIMAX_CANVAS_MULTIPLE,
     minDurationSec,
-    minFrameCount,
     newBatchSegment,
     preferredDurationSecFromFrames,
     refAudioLabel,
@@ -35,9 +33,7 @@ import {
     MIXED_SEGMENT_TASKS,
     roundDurationSec,
     sumFrameCounts,
-    createUploadId,
     fileForComfyUpload,
-    safeUploadFilename,
 } from "./minimax_gen_timeline.js";
 import { refreshPromptTokenEditors, teardownPromptImageMentions, wirePromptImageMentions } from "./minimax_prompt_mentions.js";
 import { t } from "./minimax_i18n.js";
@@ -645,7 +641,6 @@ export const IMAGE_BATCH_STYLES = `
 }
 `;
 
-const BATCH_CHUNK_SIZE = 8 * 1024 * 1024;
 const BATCH_UPLOAD_SOFT_LIMIT = 95 * 1024 * 1024;
 
 async function uploadImage(file) {
@@ -659,27 +654,6 @@ async function uploadImage(file) {
     return resp.json();
 }
 
-async function uploadChunked(file) {
-    const filename = safeUploadFilename(file?.name, file?.type);
-    const uploadId = createUploadId();
-    const totalChunks = Math.ceil(file.size / BATCH_CHUNK_SIZE);
-    for (let i = 0; i < totalChunks; i++) {
-        const start = i * BATCH_CHUNK_SIZE;
-        const end = Math.min(start + BATCH_CHUNK_SIZE, file.size);
-        const body = new FormData();
-        body.append("upload_id", uploadId);
-        body.append("chunk_index", String(i));
-        body.append("total_chunks", String(totalChunks));
-        body.append("filename", filename);
-        body.append("chunk", file.slice(start, end), `${filename}.part`);
-        const resp = await api.fetchApi("/cinestack/h3/upload_chunk", { method: "POST", body });
-        if (!resp.ok) throw new Error(await resp.text() || t("upload.chunkFailed", { status: resp.status }));
-        const data = await resp.json();
-        if (data.name) return data;
-    }
-    throw new Error(t("upload.chunkIncomplete"));
-}
-
 async function uploadMedia(file) {
     if (file.size <= BATCH_UPLOAD_SOFT_LIMIT) {
         try {
@@ -689,7 +663,7 @@ async function uploadMedia(file) {
             if (!/too large|size|413/i.test(msg)) throw err;
         }
     }
-    return uploadChunked(file);
+    return uploadInputChunks(file);
 }
 
 function relPath(upload) {
@@ -1020,8 +994,10 @@ export function deleteImageBatchGroup(editor, index) {
     // Persist drafts while DOM still matches the current array, then splice.
     flushBatchPromptInputs(editor);
     flushBatchDurationInputs(editor);
+    const checked = editor.captureRunSelection?.();
     editor.timeline.segments.splice(index, 1);
     normalizeImageBatchSegments(editor);
+    editor.restoreRunSelection?.(checked);
     editor.selectedIndex = clamp(
         editor.selectedIndex > index ? editor.selectedIndex - 1 : editor.selectedIndex,
         0,
@@ -3053,7 +3029,6 @@ export function bindImageBatchEvents(editor) {
 
 /** Default list viewport when the node is at content-sized height (not user-stretched). */
 export const BATCH_LIST_MAX_H = 640;
-const BATCH_LIST_MIN_H = 160;
 const BATCH_LIST_GAP = 8;
 const BATCH_TOOLBAR_H = 48;
 const BATCH_PANEL_CHROME = 28;

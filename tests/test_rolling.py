@@ -169,6 +169,28 @@ class RollingTests(unittest.TestCase):
         meta = json.loads((Path(plan.segment_mp4_run_dir) / "manifest.json").read_text())
         self.assertEqual([e["first"]["frames"] for e in meta["segments"]], [38, 50, 51])
 
+    def test_normal_phase_trim_keeps_selected_and_timeline_positions_aligned(self):
+        base = self.continuity_plan(False)
+        base.run_indices = frozenset({0})
+        base.segments[1].continuity_from_prev = False
+        self.continuity_run(base)
+        untouched = f.cache._cache_dir("fixture") / "seg_0000.handoff.json"
+        before = untouched.read_bytes()
+
+        plan = self.continuity_plan(False)
+        plan.run_indices = frozenset({1, 2})
+        plan.segments[1].continuity_from_prev = False
+        result, pins = self.continuity_run(plan)
+
+        self.assertEqual(pins, [39])
+        self.assertEqual(result[4], [39, 38, 51])
+        for merged_index, selected_index in ((0, 1), (5, 6)):
+            self.assertEqual([int(clip.shape[0]) for clip in result[selected_index]], [38, 51])
+            self.assertTrue(f.torch.equal(result[merged_index][39:77], result[selected_index][0]))
+        handoff = f.cache.load_segment_handoff_meta("fixture", plan.segments[1], plan)
+        self.assertEqual((handoff["phase_align_trim"], handoff["export_frames"]), (1, 38))
+        self.assertEqual(untouched.read_bytes(), before)
+
     def test_partial_run_reads_bounded_predecessor_window(self):
         self.continuity_run(self.continuity_plan())
         plan = self.continuity_plan()

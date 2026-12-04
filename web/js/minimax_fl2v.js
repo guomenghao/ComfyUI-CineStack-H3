@@ -647,11 +647,6 @@ export function setFl2vShotDurationSec(editor, shotIndex, seconds) {
     syncFl2vFromShots(editor);
 }
 
-/** @deprecated alias */
-export function setFl2vStartDurationSec(editor, segIndex, seconds) {
-    return setFl2vShotDurationSec(editor, segIndex, seconds);
-}
-
 /**
  * Ripple-trim right edge of shot `index` by frame end, update that shot's durationSec,
  * rebuild layout from shots.
@@ -734,8 +729,10 @@ export function removeFl2vShot(editor, index) {
     const shots = editor.timeline.shots || [];
     const idx = clamp(parseInt(index, 10) || 0, 0, Math.max(0, shots.length - 1));
     if (!shots[idx]) return;
+    const checked = editor.captureRunSelection?.();
     shots.splice(idx, 1);
     syncFl2vFromShots(editor);
+    editor.restoreRunSelection?.(checked);
     editor.selectedIndex = clamp(idx, 0, Math.max(0, shots.length - 1));
     if (!shots.length) editor.selectedIndex = 0;
 }
@@ -792,11 +789,6 @@ export function openFl2vUpload(editor) {
 export function openFl2vAddShot(editor) {
     return openFl2vUpload(editor);
 }
-
-/** @deprecated — slots handle replace */
-export function openFl2vReplace() {}
-/** @deprecated */
-export function openFl2vInsert() {}
 
 export function mountFl2vPanel(parent) {
     const wrap = document.createElement("div");
@@ -1768,21 +1760,4 @@ export function updateFl2vToolbarBtns(editor) {
         btn.classList.toggle("hidden", !show);
     }
     editor?.syncGroupNavButtons?.();
-}
-
-/** @deprecated */
-export function updateFl2vReplaceBtn(editor) {
-    updateFl2vToolbarBtns(editor);
-}
-/** @deprecated */
-export function updateFl2vInsertBtns(editor) {
-    updateFl2vToolbarBtns(editor);
-}
-
-/** Stubs for removed both-role seam API (timeline may still import briefly). */
-export function isFl2vBothRole() {
-    return false;
-}
-export function getFl2vSeamRatio() {
-    return 0.5;
 }

@@ -119,6 +119,27 @@ class HostMemoryTests(unittest.TestCase):
         self.assertEqual(self.state['patches'][0].size, 0)
         self.assertEqual(self.events[-2:], ['drain', 'reset'])
 
+    def test_guider_setup_failure_restores_tiles_and_releases_buffers(self):
+        self.custom.BasicGuider.execute = mock.Mock(side_effect=RuntimeError('guider setup failed'))
+        tiled = importlib.import_module(f.PKG + '.director.spatial_tiled_sampling')
+        restore = mock.Mock()
+        hook = lambda: None
+        state = NS(denoise_mask_function=hook, current_video_mask=object(), current_audio_mask=None)
+        clone = NS(_director_continue_remask=state, model_options={'denoise_mask_function': hook})
+        with mock.patch.object(tiled, 'wrap_sampler_spatial_tiles', return_value=restore):
+            with self.assertRaisesRegex(RuntimeError, 'guider setup failed'):
+                self.sample(enable_tiling=True, after_shift=lambda *args: clone)
+        restore.assert_called_once_with()
+        self.assertNotIn('denoise_mask_function', clone.model_options)
+        self.assertIsNone(state.current_video_mask)
+        self.assertEqual(self.events[-2:], ['drain', 'reset'])
+
+    def test_remask_passthrough_preserves_upstream_mask_hook(self):
+        hook = object()
+        self.patcher.model_options = {'denoise_mask_function': hook}
+        self.sample(after_shift=lambda model, *args: model)
+        self.assertIs(self.patcher.model_options['denoise_mask_function'], hook)
+
     def test_cleanup_failure_does_not_mask_sampler_failure_or_reset_after_failed_drain(self):
         self.prefetch.cleanup_prefetch_queues = mock.Mock(side_effect=ValueError('drain failed'))
         self.mm.reset_cast_buffers = mock.Mock()

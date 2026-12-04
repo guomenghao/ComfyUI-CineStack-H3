@@ -172,88 +172,89 @@ def sample_single_stage(
         )
         sigma_t = _unpack_node_output(sigma_out)[0]
 
-    if callable(after_shift):
-        remasked = after_shift(model_use, latent, sigma_t)
-        if remasked is not None:
-            model_use = remasked
-
-    sampler_obj = _unpack_node_output(KSamplerSelect.execute(str(sampler_name)))[0]
-    if noise_override is not None:
-        noise_obj = _FixedNoise(noise_override, seed=int(seed or 0))
-    elif zero_noise:
-        noise_obj = _ZeroNoise()
-    else:
-        noise_obj = _unpack_node_output(RandomNoise.execute(int(seed)))[0]
-    restore_tiles = None
-    if enable_tiling:
-        from .spatial_tiled_sampling import wrap_sampler_spatial_tiles
-
-        restore_tiles = wrap_sampler_spatial_tiles(
-            sampler_obj,
-            n_tiles=tile_count,
-            overlap_pixels=tile_overlap,
-        )
-
-    neg = negative if negative else []
-    if _use_basic_guider(cfg, neg):
-        guider = _unpack_node_output(BasicGuider.execute(model_use, positive))[0]
-    else:
-        guider = _unpack_node_output(
-            CFGGuider.execute(model_use, positive, neg, float(cfg))
-        )[0]
-
-    def _run_official() -> dict:
-        sampled = SamplerCustomAdvanced.execute(
-            noise_obj, guider, sampler_obj, sigma_t, latent
-        )
-        return _unpack_node_output(sampled)[0]
-
-    orig_sample = (
-        guider.sample if (on_step_preview is not None or on_step_state is not None) else None
-    )
-    if orig_sample is not None:
-        every = max(1, int(preview_every))
-
-        def sample_wrapped(noise, latent_image, sampler, sigmas_in, **kwargs):
-            inner_cb = kwargs.get("callback")
-
-            def callback(step, x0, x, total_steps):
-                if on_step_state is not None:
-                    try:
-                        on_step_state(int(step), int(total_steps), x0, x)
-                    except Exception as exc:
-                        log.debug("Step state callback skipped: %s", exc)
-                try:
-                    if on_step_preview is not None:
-                        last = max(0, int(total_steps) - 1)
-                        if int(preview_every) < 0:
-                            show = step >= last
-                        else:
-                            show = step % every == 0 or step >= last
-                        if show:
-                            on_step_preview(int(step), int(total_steps), x0)
-                except Exception as exc:
-                    log.debug("Step preview callback skipped: %s", exc)
-                if inner_cb is not None:
-                    inner_cb(step, x0, x, total_steps)
-
-            kwargs["callback"] = callback
-            return orig_sample(noise, latent_image, sampler, sigmas_in, **kwargs)
-
-        guider.sample = sample_wrapped
     from .memory_diagnostics import record_sampling_memory
     from .vram_cleanup import cleanup_sampling_buffers
 
-    record_sampling_memory("sampler_execute_before", phase=phase_name)
+    owns_remask = False
+    restore_tiles = None
+    orig_sample = None
     try:
-        out = _run_official()
+        if callable(after_shift):
+            remasked = after_shift(model_use, latent, sigma_t)
+            if remasked is not None and remasked is not model_use:
+                model_use = remasked
+                owns_remask = True
+            del remasked
+
+        sampler_obj = _unpack_node_output(KSamplerSelect.execute(str(sampler_name)))[0]
+        if noise_override is not None:
+            noise_obj = _FixedNoise(noise_override, seed=int(seed or 0))
+        elif zero_noise:
+            noise_obj = _ZeroNoise()
+        else:
+            noise_obj = _unpack_node_output(RandomNoise.execute(int(seed)))[0]
+        if enable_tiling:
+            from .spatial_tiled_sampling import wrap_sampler_spatial_tiles
+
+            restore_tiles = wrap_sampler_spatial_tiles(
+                sampler_obj,
+                n_tiles=tile_count,
+                overlap_pixels=tile_overlap,
+            )
+
+        neg = negative if negative else []
+        if _use_basic_guider(cfg, neg):
+            guider = _unpack_node_output(BasicGuider.execute(model_use, positive))[0]
+        else:
+            guider = _unpack_node_output(
+                CFGGuider.execute(model_use, positive, neg, float(cfg))
+            )[0]
+
+        orig_sample = (
+            guider.sample if (on_step_preview is not None or on_step_state is not None) else None
+        )
+        if orig_sample is not None:
+            every = max(1, int(preview_every))
+
+            def sample_wrapped(noise, latent_image, sampler, sigmas_in, **kwargs):
+                inner_cb = kwargs.get("callback")
+
+                def callback(step, x0, x, total_steps):
+                    if on_step_state is not None:
+                        try:
+                            on_step_state(int(step), int(total_steps), x0, x)
+                        except Exception as exc:
+                            log.debug("Step state callback skipped: %s", exc)
+                    try:
+                        if on_step_preview is not None:
+                            last = max(0, int(total_steps) - 1)
+                            if int(preview_every) < 0:
+                                show = step >= last
+                            else:
+                                show = step % every == 0 or step >= last
+                            if show:
+                                on_step_preview(int(step), int(total_steps), x0)
+                    except Exception as exc:
+                        log.debug("Step preview callback skipped: %s", exc)
+                    if inner_cb is not None:
+                        inner_cb(step, x0, x, total_steps)
+
+                kwargs["callback"] = callback
+                return orig_sample(noise, latent_image, sampler, sigmas_in, **kwargs)
+
+            guider.sample = sample_wrapped
+
+        record_sampling_memory("sampler_execute_before", phase=phase_name)
+        out = _unpack_node_output(
+            SamplerCustomAdvanced.execute(noise_obj, guider, sampler_obj, sigma_t, latent)
+        )[0]
         record_sampling_memory("sampler_execute_after", phase=phase_name)
     finally:
         if orig_sample is not None:
             guider.sample = orig_sample
         if restore_tiles is not None:
             restore_tiles()
-        if callable(after_shift):
+        if owns_remask:
             try:
                 from .h3_latent_continue import uninstall_continue_prefix_remask
 
